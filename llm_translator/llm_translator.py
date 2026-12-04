@@ -176,7 +176,7 @@ class LatentRegularizer(nn.Module):
 
 
 class LLMTranslatorModel(LLM_ModelBase):
-    """翻译架构语言模型：源编码、翻译成高效语言、高效语言推理、解码预测后续字符。"""
+    """翻译架构语言模型：源编码、翻译成高效语言、高效语言推理、链式解码预测后续字符。"""
 
     def __init__(
         self,
@@ -244,11 +244,12 @@ class LLMTranslatorModel(LLM_ModelBase):
             var_target=variance_target,
             temperature=contrast_temperature,
         )
-        self.vec_to_word: module.Vec2Word = module.Vec2Word(
+        self.vec_to_word: module.Vec2Word_ChainRule = module.Vec2Word_ChainRule(
             infer_embd_dim=latent_dim,
             token_dim=token_embd,
             vocab_size=vocab_map.max_vocab_size,
             forecast_steps=forecast_steps,
+            prefix_head_nums=head_nums,
         )
 
         self.apply(self._init_weights)
@@ -278,7 +279,11 @@ class LLMTranslatorModel(LLM_ModelBase):
         src = self.encoder(idx)  # (B, T, token_embd)
         latent = self.translator(src)  # (B, latent_nums, latent_dim)
         latent_out = self.language_blocks(latent)  # (B, latent_nums, latent_dim)
-        logits = self.vec_to_word(latent_out)  # (B, out_nums, vocab_size)
+        # 训练时以真值 y_<k 为前缀（teacher forcing）；推理时前缀为空
+        prefix = targets[:, :-1] if targets is not None else None
+        logits = self.vec_to_word(
+            latent_out, prefix
+        )  # (B, out_nums, vocab_size)
 
         loss: torch.Tensor | None
         if targets is None:
@@ -286,7 +291,7 @@ class LLMTranslatorModel(LLM_ModelBase):
         else:
             logits = logits.view(B * self.out_nums, -1)  #  (B * out_nums, vocab_size)
             targets = targets.view(-1)  # (B * out_nums,)
-            # 各 forecast step 等权的因子化 NLL：对全部 (B * out_nums) 个位置取平均
+            # 各 forecast step 等权的链式 NLL：对全部 (B * out_nums) 个位置取平均
             loss = F.cross_entropy(logits, targets)
 
             pred = self.latent_predictor(latent_out[:, :-1])

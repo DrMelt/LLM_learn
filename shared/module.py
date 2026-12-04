@@ -416,3 +416,97 @@ class Vec2Word(nn.Module):
         )  # (B, forecast_steps, token_dim)
         logits = self.vec_to_word(attended_vec)  # (B, forecast_steps, vocab_size)
         return logits
+
+
+class Vec2Word_ChainRule(nn.Module):
+    """把 inference_vec 解码为各 forecast step 的字符分布，step k 以 ``y_<k`` 为条件。
+
+    step k 的 query 由 forecast 位置嵌入与前缀状态相加得到；前缀状态由
+    ``start_embedding`` 与 ``y_<k`` 的字符嵌入（逐位加位置嵌入）经因果自注意力聚合，
+    因此第 k 位只含 y_0 … y_{k-1}，logits 对应 ``p(y_k | inference_vec, y_<k)``。
+    """
+
+    def __init__(
+        self,
+        infer_embd_dim: int,
+        token_dim: int,
+        vocab_size: int,
+        forecast_steps: int,
+        n_layer_prefix: int = 1,
+        prefix_head_nums: int = 4,
+    ):
+        super().__init__()
+        self.forecast_steps = forecast_steps
+        self.infer_embd_dim = infer_embd_dim
+        # 位置嵌入：既生成 forecast step 的 query，也标记前缀 token 的位置
+        self.position_embedding_table = nn.Embedding(forecast_steps, token_dim)
+        # 前缀字符嵌入，训练时是真值 y_<k
+        self.target_embedding = nn.Embedding(vocab_size, token_dim)
+        # 空前缀的起始向量；nn.Parameter 不在 _init_weights 覆盖范围，需就地初始化
+        self.start_embedding = nn.Parameter(torch.empty(token_dim))
+        nn.init.normal_(self.start_embedding, mean=0.0, std=0.02)
+        # 前缀的因果自注意力，序列长度固定为 forecast_steps
+        self.prefix_blocks = nn.ModuleList(
+            [
+                Block(
+                    n_embd=token_dim,
+                    n_head=prefix_head_nums,
+                    block_size=forecast_steps,
+                )
+                for _ in range(n_layer_prefix)
+            ]
+        )
+        # 用 ``MultiHeadAttention_A2B`` 从 ``inference_vec`` 中抽取 forecast_steps 个输出
+        self.attention_a2b = MultiHeadAttention_A2B(
+            num_heads=4,
+            head_size=infer_embd_dim // 4,
+            a_embd=infer_embd_dim,
+            b_embd=token_dim,
+        )
+        self.vec_to_word = nn.Linear(token_dim, vocab_size, bias=False)
+
+    def _prefix_states(self, prefix_tokens: torch.Tensor) -> torch.Tensor:
+        """prefix_tokens: (B, forecast_steps-1) 的 y_<k，右移一位并前置起始向量。
+
+        逐位加位置嵌入，否则前缀顺序在注意力中会丢失（前序 token 置换不变）。
+        """
+        B = prefix_tokens.shape[0]
+        pos_emb = self.position_embedding_table(
+            torch.arange(self.forecast_steps, device=prefix_tokens.device)
+        )  # (forecast_steps, token_dim)
+        start = (
+            self.start_embedding.unsqueeze(0).expand(B, 1, -1) + pos_emb[0]
+        )  # (B, 1, token_dim)
+        if self.forecast_steps > 1:
+            x = torch.cat(
+                [start, self.target_embedding(prefix_tokens) + pos_emb[1:]], dim=1
+            )  # (B, forecast_steps, token_dim)
+        else:
+            x = start
+        for layer in self.prefix_blocks:
+            x = layer(x)
+        return x  # (B, forecast_steps, token_dim)
+
+    def forward(
+        self, inference_vec: torch.Tensor, prefix_tokens: torch.Tensor | None = None
+    ) -> torch.Tensor:
+        """inference_vec: (B, n, infer_embd_dim)。``prefix_tokens`` 为 None 时按空前缀处理，
+        此时只有第 0 个 forecast step 的结果有意义。"""
+        B = inference_vec.shape[0]
+        if prefix_tokens is None:
+            prefix_tokens = torch.zeros(
+                (B, max(self.forecast_steps - 1, 0)),
+                dtype=torch.long,
+                device=inference_vec.device,
+            )
+        prefix = self._prefix_states(prefix_tokens)  # (B, forecast_steps, token_dim)
+        positions = torch.arange(self.forecast_steps, device=inference_vec.device)
+        query_vec = (
+            self.position_embedding_table(positions).unsqueeze(0).expand(B, -1, -1)
+            + prefix
+        )  # (B, forecast_steps, token_dim)
+        attended_vec = self.attention_a2b(
+            inference_vec, query_vec
+        )  # (B, forecast_steps, token_dim)
+        logits = self.vec_to_word(attended_vec)  # (B, forecast_steps, vocab_size)
+        return logits
