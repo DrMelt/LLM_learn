@@ -6,8 +6,10 @@ from torch import nn
 from torch.nn import functional as F
 from torch.utils.tensorboard import SummaryWriter
 
-from shared.data import *
+from preprocess.reader import iter_file_texts
+from shared.data import CharacterMapper, get_batch
 from shared.module import *
+from shared.paths import PROJECT_ROOT
 
 device = "cuda" if torch.cuda.is_available() else "cpu"
 
@@ -103,7 +105,10 @@ if __name__ == "__main__":
     os.chdir(current_dir)
     writer = SummaryWriter("/root/tf-logs/nanoGPT")
 
-    text_train, text_val = read_files(Path("inputs"), train_p=0.9)
+    entries = [text for _, text in iter_file_texts(PROJECT_ROOT / "inputs")]
+    split_idx = int(len(entries) * 0.9)
+    text_train = "\n".join(entries[:split_idx])
+    text_val = "\n".join(entries[split_idx:])
     # here are all the unique characters that occur in this text
 
     chars: list[str] = sorted(list(set(text_train + text_val)))

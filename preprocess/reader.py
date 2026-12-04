@@ -1,11 +1,13 @@
-import os
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from collections.abc import Iterator
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import chardet
 import ebooklib
 from bs4 import BeautifulSoup
 from ebooklib import epub
+
+SUPPORTED_SUFFIXES: frozenset[str] = frozenset({".txt", ".epub"})
 
 
 def read_epub_content(book: epub.EpubBook) -> str:
@@ -45,33 +47,20 @@ def read_file(file_path: Path) -> str:
             book = epub.read_epub(file_path)
             return read_epub_content(book)
 
-    except Exception as e:
+    except Exception as e:  # noqa: BLE001
         print(f"无法读取文件 {file_path}，错误: {e}")
     return ""
 
 
-def read_files(folder_path: Path, train_p: float = 0.9) -> tuple[str, str]:
-    """递归读取目录下所有文件，按字符比例切分为训练与验证文本。
-
-    每个文件前 ``train_p`` 比例的字符进入训练集，其余进入验证集；
-    片段之间用 ``<file_split/>`` 连接，读取失败或内容为空的文件被跳过。
-    """
-    train_chunks: list[str] = []
-    val_chunks: list[str] = []
-    paths: list[Path] = []
-    for root, _, files in os.walk(folder_path):
-        for fn in files:
-            paths.append(Path(root) / fn)
-
+def iter_file_texts(folder_path: Path) -> Iterator[tuple[Path, str]]:
+    """按路径顺序读取目录下的 TXT 与 EPUB 文件，跳过空内容。"""
+    paths = sorted(
+        path
+        for path in folder_path.rglob("*")
+        if path.is_file() and path.suffix.lower() in SUPPORTED_SUFFIXES
+    )
     # 并行读取文件，IO 密集型任务用线程池即可
     with ThreadPoolExecutor() as exe:
-        futures = {exe.submit(read_file, p): p for p in paths}
-        for fut in as_completed(futures):
-            content = fut.result()
-            if not content:
-                continue
-            split_idx = int(len(content) * train_p)
-            train_chunks.append(content[:split_idx])
-            val_chunks.append(content[split_idx:])
-    sep = "<file_split/>"
-    return sep.join(train_chunks), sep.join(val_chunks)
+        for path, content in zip(paths, exe.map(read_file, paths)):
+            if content:
+                yield path, content
