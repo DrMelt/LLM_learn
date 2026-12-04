@@ -6,7 +6,6 @@ from torch.nn import functional as F
 
 from shared import module
 from shared.data import CharacterMapper, get_batch
-from shared.device import DEVICE
 from shared.model_base import LLM_ModelBase
 from shared.module import ForgetModule
 
@@ -101,12 +100,6 @@ class LLMFixedModel(LLM_ModelBase):
             forecast_steps=forecast_steps,
         )
 
-        self.register_buffer(
-            "infer_vec_weight",
-            torch.arange(1, self.out_nums + 1, device=DEVICE).flip(0).view(1, -1)
-            / self.out_nums,
-        )  # (1, out_nums)，首个 forecast step 权重为 1，越靠后越小
-
         self.apply(self._init_weights)
 
     def _init_weights(self, module: nn.Module) -> None:
@@ -150,11 +143,8 @@ class LLMFixedModel(LLM_ModelBase):
         else:
             logits = logits.view(B * self.out_nums, -1)  #  (B * out_nums, vocab_size)
             targets = targets.view(-1)  # (B * out_nums,)
-            loss = F.cross_entropy(logits, targets, reduction="none").view(
-                B, -1
-            )  # (B, out_nums)
-            loss_weight = self.get_buffer("infer_vec_weight")  # (1, out_nums)
-            loss = (loss * loss_weight).mean()
+            # 各 forecast step 等权的因子化 NLL：对全部 (B * out_nums) 个位置取平均
+            loss = F.cross_entropy(logits, targets)
 
         return logits, loss
 
