@@ -146,7 +146,12 @@ class ForgetModule(nn.Module):
 
 
 class Head(nn.Module):
-    """带因果掩码的单头自注意力。"""
+    """带因果掩码的单头自注意力。
+
+    掩码与 ``head_size**-0.5`` 的缩放都交给 ``scaled_dot_product_attention`` 承担，
+    避免物化 (B, T, T) 的注意力矩阵，显存从 O(B·T²) 降到 O(B·T)。
+    ``block_size`` 仅为兼容调用方签名而保留，不再参与计算。
+    """
 
     def __init__(self, n_embd: int, head_size: int, block_size: int):
         super().__init__()
@@ -154,31 +159,16 @@ class Head(nn.Module):
         self.key = nn.Linear(n_embd, head_size, bias=False)
         self.query = nn.Linear(n_embd, head_size, bias=False)
         self.value = nn.Linear(n_embd, head_size, bias=False)
-        self.register_buffer(
-            "tril_mask",
-            torch.triu(torch.ones(block_size, block_size), diagonal=1).bool(),
-        )
 
         # self.dropout = nn.Dropout(dropout)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         # 输入 (B, T, C)，输出 (B, T, head_size)
-        B, T, C = x.shape
-        k = self.key(x)  # (B, T, hs)
         q = self.query(x)  # (B, T, hs)
-        # 计算 attention score
-        wei = (
-            q @ k.transpose(-2, -1) * self.head_size**-0.5
-        )  # (B, T, hs) @ (B, hs, T) -> (B, T, T)
-        wei = wei.masked_fill(
-            self.get_buffer("tril_mask")[:T, :T], float("-inf")
-        )  # (B, T, T)
-        wei = F.softmax(wei, dim=-1)  # (B, T, T)
-        # wei = self.dropout(wei)
-        # 对 value 做加权聚合
+        k = self.key(x)  # (B, T, hs)
         val = self.value(x)  # (B, T, hs)
-        out = wei @ val  # (B, T, T) @ (B, T, hs) -> (B, T, hs)
-        return out
+        # is_causal=True 等价于原来的严格上三角 -inf 掩码
+        return F.scaled_dot_product_attention(q, k, val, is_causal=True)
 
 
 class Head_CompleteInformation(nn.Module):
@@ -192,17 +182,11 @@ class Head_CompleteInformation(nn.Module):
         self.value = nn.Linear(n_embd, head_size, bias=False)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        k = self.key(x)  # (B, T, hs)
         q = self.query(x)  # (B, T, hs)
-        # 计算 attention score
-        wei = (
-            q @ k.transpose(-2, -1) * self.head_size**-0.5
-        )  # (B, T, hs) @ (B, hs, T) -> (B, T, T)
-        wei = F.softmax(wei, dim=-1)  # (B, T, T)
-        # 对 value 做加权聚合
+        k = self.key(x)  # (B, T, hs)
         val = self.value(x)  # (B, T, hs)
-        out = wei @ val  # (B, T, T) @ (B, T, hs) -> (B, T, hs)
-        return out
+        # 全序列可见，无需掩码；缩放由 SDPA 按 head_size**-0.5 处理
+        return F.scaled_dot_product_attention(q, k, val)
 
 
 class Head_A2B(nn.Module):
@@ -216,18 +200,11 @@ class Head_A2B(nn.Module):
         self.value = nn.Linear(a_n_embd, head_size, bias=False)
 
     def forward(self, a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
-        k = self.key(a)  # (B, a_size, hs)
         q = self.query(b)  # (B, b_size, hs)
-        # 计算 attention score
-        wei = q @ k.transpose(
-            -2, -1
-        )  # (B, b_size, hs) @ (B, hs, a_size) -> (B, b_size, a_size)
-
-        wei = F.softmax(wei * self.head_size**-0.5, dim=-1)  # (B, b_size, a_size)
-        # 对 value 做加权聚合
+        k = self.key(a)  # (B, a_size, hs)
         val = self.value(a)  # (B, a_size, hs)
-        out = wei @ val  # (B, b_size, a_size) @ (B, a_size, hs) -> (B, b_size, hs)
-        return out
+        # 跨序列注意力无掩码；缩放由 SDPA 按 head_size**-0.5 处理
+        return F.scaled_dot_product_attention(q, k, val)
 
 
 class Head_A2B_Lite(nn.Module):

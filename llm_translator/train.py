@@ -59,10 +59,12 @@ def train() -> None:
     train_env.train_loop(
         save_iters=10000,
         eval_interval=1000,
-        batch_size=512,
+        batch_size=128,  # 单 micro-batch 的批大小，显存峰值约 3.5 GiB
         eval_iters=10,
         max_data_len=512,
         save_dir=model_dir,
+        accum_steps=4,  # 梯度累积步数，有效 batch = 128 * 4 = 512
+        eval_batch_size=32,  # 评估用更小的批，避免评估阶段显存峰值
     )
 
 

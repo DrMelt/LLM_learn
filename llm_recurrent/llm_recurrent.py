@@ -176,21 +176,23 @@ class LLMRecurrentModel(LLM_ModelBase):
         batch_size: int,
         optimizer: torch.optim.Optimizer,
         scheduler: torch.optim.lr_scheduler.LRScheduler,
+        accum_steps: int = 1,
     ) -> None:
-        """随机采样上下文长度，执行一次参数更新。"""
-        data_sample_len = random.randint(1, max_data_len)
-        xb, yb = get_batch(
-            data=data,
-            block_size=data_sample_len,
-            batch_size=batch_size,
-            target_len=self.out_nums,
-            target_offset=data_sample_len,
-        )
-        _, loss = self(xb, yb)
-        assert loss is not None
-        loss = loss * (data_sample_len / (data_sample_len + 8.0))
-        optimizer.zero_grad()
-        loss.backward()
+        """随机采样上下文长度，累积 ``accum_steps`` 个 micro-batch 后执行一次参数更新。"""
+        optimizer.zero_grad(set_to_none=True)
+        for _ in range(accum_steps):
+            data_sample_len = random.randint(1, max_data_len)
+            xb, yb = get_batch(
+                data=data,
+                block_size=data_sample_len,
+                batch_size=batch_size,
+                target_len=self.out_nums,
+                target_offset=data_sample_len,
+            )
+            _, loss = self(xb, yb)
+            assert loss is not None
+            loss = loss * (data_sample_len / (data_sample_len + 8.0))
+            (loss / accum_steps).backward()
         torch.nn.utils.clip_grad_norm_(self.parameters(), max_norm=2.0)
         optimizer.step()
         scheduler.step()

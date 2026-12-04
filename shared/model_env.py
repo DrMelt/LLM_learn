@@ -95,8 +95,9 @@ class TrainEnv:
         self,
         batch_size: int,
         max_data_len: int = 512,
+        accum_steps: int = 1,
     ) -> None:
-        """执行单步训练"""
+        """执行单步训练（``accum_steps`` > 1 时为梯度累积，有效 batch 为两者乘积）"""
         assert self.model is not None, "Model is not set"
         assert self.train_data is not None, "Train data is not set"
         assert self.optimizer is not None, "Optimizer is not set"
@@ -108,6 +109,7 @@ class TrainEnv:
             batch_size=batch_size,
             optimizer=self.optimizer,
             scheduler=self.scheduler,
+            accum_steps=accum_steps,
         )
 
     def evaluate_model(
@@ -189,8 +191,13 @@ class TrainEnv:
         eval_iters: int,
         max_data_len: int,
         save_dir: Path,
+        accum_steps: int = 1,
+        eval_batch_size: int | None = None,
     ) -> None:
+        """训练循环。``accum_steps`` 为梯度累积步数；``eval_batch_size`` 为 None 时沿用 ``batch_size``。"""
         assert self.model is not None, "请先初始化模型"
+
+        eval_batch: int = eval_batch_size if eval_batch_size is not None else batch_size
 
         while True:
             if self.model.iter_n % save_iters == 0:
@@ -198,7 +205,7 @@ class TrainEnv:
 
             if self.model.iter_n % eval_interval == 0:
                 losses = self.evaluate_model(
-                    batch_size=batch_size,
+                    batch_size=eval_batch,
                     eval_iters=eval_iters,
                     block_size_range=(1, max_data_len),
                 )
@@ -209,4 +216,8 @@ class TrainEnv:
                     losses=losses,
                 )
 
-            self.train_step(batch_size=batch_size, max_data_len=max_data_len)
+            self.train_step(
+                batch_size=batch_size,
+                max_data_len=max_data_len,
+                accum_steps=accum_steps,
+            )

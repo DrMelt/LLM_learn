@@ -32,6 +32,7 @@ class LLM_ModelBase(nn.Module):
         batch_size: int,
         optimizer: torch.optim.Optimizer,
         scheduler: torch.optim.lr_scheduler.LRScheduler,
+        accum_steps: int = 1,
     ) -> None:
         raise NotImplementedError("train_step method must be implemented in subclass")
 
