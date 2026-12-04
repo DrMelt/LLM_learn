@@ -1,20 +1,15 @@
-import sys
-from pathlib import Path
 import random
 from typing import Optional
+
 import torch
 import torch.nn as nn
 from torch.nn import functional as F
-import pickle
 
-project_root = Path(__file__).resolve().parent.parent
-sys.path.insert(0, str(project_root))
-
-from shared import module, units, model_env
-from shared.units import *
-from shared.module import *
-
-device = "cuda" if torch.cuda.is_available() else "cpu"
+from shared import module
+from shared.data import CharacterMapper, get_batch
+from shared.device import DEVICE
+from shared.model_base import LLM_ModelBase
+from shared.module import ForgetModule
 
 
 class LLMRecurrentBlock(nn.Module):
@@ -61,10 +56,10 @@ class LLMRecurrentBlocks(nn.Module):
         return b
 
 
-class LLMRecurrentModel(module.LLM_ModelBase):
+class LLMRecurrentModel(LLM_ModelBase):
     def __init__(
         self,
-        vocab_map: units.CharacterMapper,
+        vocab_map: CharacterMapper,
         token_embd: int,
         head_nums: int,
         head_size: int,
@@ -105,11 +100,10 @@ class LLMRecurrentModel(module.LLM_ModelBase):
 
         self.register_buffer(
             "infer_vec_weight",
-            torch.arange(1, self.out_nums + 1, device=device).flip(0).view(1, -1)
+            torch.arange(1, self.out_nums + 1, device=DEVICE).flip(0).view(1, -1)
             / self.out_nums,
         )  # (1, out_nums)
 
-        # better init, not covered in the original GPT video, but important, will cover in followup video
         self.apply(self._init_weights)
 
     def _init_weights(self, module: nn.Module):
@@ -149,8 +143,8 @@ class LLMRecurrentModel(module.LLM_ModelBase):
         if targets is None:
             loss = None
         else:
-            logits = logits.view(B * self.out_nums, -1)
-            targets = targets.view(-1)
+            logits = logits.view(B * self.out_nums, -1)  #  (B * out_nums, vocab_size)
+            targets = targets.view(-1)  # (B * out_nums,)
             loss = F.cross_entropy(logits, targets, reduction="none").view(
                 B, -1
             )  # (B, out_nums)
@@ -162,18 +156,11 @@ class LLMRecurrentModel(module.LLM_ModelBase):
     def generate(
         self, idx: torch.Tensor, max_new_tokens: int, temperature: float = 1.0
     ) -> torch.Tensor:
-        # idx is (B, T) array of indices in the current context
         for _ in range(max_new_tokens):
-            # # crop idx to the last block_size tokens
-            # idx_cond = idx[:, -self.block_size :]
-            # get the predictions
             logits, loss = self(idx)
-            # apply softmax to get probabilities
             logits = logits[:, 0, :]  # (B, vocab_size)
             probs = F.softmax(logits / temperature, dim=-1)  # (B, vocab_size)
-            # sample from the distribution
             idx_next = torch.multinomial(probs, num_samples=1)  # (B, 1)
-            # append sampled index to the running sequence
             idx = torch.cat((idx, idx_next), dim=1)  # (B, T+1)
         return idx
 
@@ -186,7 +173,7 @@ class LLMRecurrentModel(module.LLM_ModelBase):
         scheduler: torch.optim.lr_scheduler.LRScheduler,
     ):
         data_sample_len = random.randint(1, max_data_len)
-        xb, yb = units.get_batch(
+        xb, yb = get_batch(
             data=data,
             block_size=data_sample_len,
             batch_size=batch_size,
@@ -199,62 +186,5 @@ class LLMRecurrentModel(module.LLM_ModelBase):
         loss.backward()
         torch.nn.utils.clip_grad_norm_(self.parameters(), max_norm=2.0)
         optimizer.step()
-        scheduler.step()  # 更新学习率
+        scheduler.step()
         self.iter_n += 1
-
-
-def train():
-    current_dir = Path(__file__).resolve().parent
-    torch.set_float32_matmul_precision("high")
-    # hyperparameters
-    load_model = False
-    model_path = current_dir / Path("model/model.pth")
-    # ------------
-    train_env = model_env.TrainEnv()
-    train_env.setup_tensorboard(Path("/root/tf-logs/llm_recurrent"))
-
-    if load_model == False:
-        with (current_dir / Path("../data_buffer/character_mapper.pkl")).open(
-            "rb"
-        ) as f:
-            character_mapper: units.CharacterMapper = pickle.load(f)
-        model = LLMRecurrentModel(
-            character_mapper,
-            token_embd=128,
-            head_nums=4,
-            head_size=64,
-            n_layer=4,
-            infer_vec_nums=32,
-            infer_dim=256,
-            out_nums=4,
-        )
-        train_env.set_model(model)
-    else:
-        train_env.load_model(model_path=model_path)
-    train_env.model_summary(input_size=(1, 512))
-
-    train_env.setup_optimizers(
-        learning_rate=1e-4,
-        warmup_iters=4096,
-        cos_T_0=1024 * 16,
-        cos_T_mult=2,
-        cos_eta_min=1e-6,
-    )
-
-    train_env.load_data(
-        current_dir / Path("../data_buffer/train_data.pt"),
-        current_dir / Path("../data_buffer/val_data.pt"),
-    )
-
-    train_env.train_loop(
-        save_iters=10000,
-        eval_interval=1000,
-        batch_size=256,
-        eval_iters=10,
-        max_data_len=512,
-        save_dir=current_dir / Path("model"),
-    )
-
-
-if __name__ == "__main__":
-    train()

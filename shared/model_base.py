@@ -1,7 +1,7 @@
 import torch
 from torch import nn
 
-from .units import CharacterMapper, get_batch
+from .data import CharacterMapper, get_batch
 
 
 class LLM_ModelBase(nn.Module):

@@ -1,17 +1,12 @@
-import os
-import sys
-from pathlib import Path
-import json
+import pickle
 
 import torch
 
-project_root = Path(__file__).resolve().parent.parent
-sys.path.insert(0, str(project_root))
-
-from shared.units import get_batch, CharacterMapper
+from shared.data import CharacterMapper, get_batch
+from shared.paths import DATA_BUFFER
 
 
-def test_get_batch():
+def check_batch():
     # 构造一个 CharacterMapper，用于编码文本
     mapper = CharacterMapper(chars_in="abcdefghijklmnopqrstuvwxyz")
 
@@ -19,7 +14,7 @@ def test_get_batch():
     entries = [
         torch.tensor(mapper.encode("abcdefghij"), dtype=torch.long),  # 长度 10
         torch.tensor(mapper.encode("klmnopqrstuvwxyz"), dtype=torch.long),  # 长度 16
-        torch.tensor(mapper.encode("abc"), dtype=torch.long),  # 长度 3（需要填充）
+        torch.tensor(mapper.encode("abc"), dtype=torch.long),  # 长度 3，需要填充
     ]
 
     block_size = 8
@@ -72,12 +67,9 @@ def test_get_batch():
         print()
 
 
-def test_pretrain_t2t_mini():
-    """测试 pretrain_t2t_mini 数据集的读取和采样（从 data_buffer 加载）。"""
-    buffer_dir = project_root / "data_buffer" / "pretrain_t2t_mini"
-
-    # 1. 加载已保存的 CharacterMapper 和数据
-    import pickle
+def check_pretrain_t2t_mini():
+    """检查 pretrain_t2t_mini 数据集的读取和采样，数据来自 data_buffer。"""
+    buffer_dir = DATA_BUFFER / "pretrain_t2t_mini"
 
     with open(buffer_dir / "character_mapper.pkl", "rb") as f:
         mapper: CharacterMapper = pickle.load(f)
@@ -100,7 +92,6 @@ def test_pretrain_t2t_mini():
     )
     print("-" * 60)
 
-    # 2. 采样参数
     block_size = 64
     batch_size = 4
     target_len = 64
@@ -141,11 +132,11 @@ def test_pretrain_t2t_mini():
 
 if __name__ == "__main__":
     print("=" * 60)
-    print("测试 1: 简单构造数据")
+    print("检查 1: 简单构造数据")
     print("=" * 60)
-    test_get_batch()
+    check_batch()
 
     print("\n" + "=" * 60)
-    print("测试 2: pretrain_t2t_mini 数据集")
+    print("检查 2: pretrain_t2t_mini 数据集")
     print("=" * 60)
-    test_pretrain_t2t_mini()
+    check_pretrain_t2t_mini()

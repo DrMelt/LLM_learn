@@ -1,15 +1,12 @@
-import os
-import random
-from pathlib import Path
-from typing import Optional, Dict, Any
-
 import torch
-import torch.nn as nn
+from pathlib import Path
+from typing import Dict, Optional
+
 from torch.utils.tensorboard import SummaryWriter
 from torchinfo import summary
 from torch.optim.lr_scheduler import LRScheduler
 
-from .units import CharacterMapper, get_batch
+from .device import DEVICE
 from .model_base import LLM_ModelBase
 
 
@@ -17,7 +14,7 @@ class TrainEnv:
     def __init__(
         self,
     ):
-        self.device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+        self.device = DEVICE
         self.model: Optional[LLM_ModelBase] = None
         self.optimizer: Optional[torch.optim.Optimizer] = None
         self.scheduler: Optional[LRScheduler] = None

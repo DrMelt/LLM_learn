@@ -8,7 +8,7 @@ import numpy as np
 from torch.nn import functional as F
 from torch.utils.tensorboard import SummaryWriter
 
-from shared.units import *
+from shared.data import *
 from shared.module import *
 
 device = "cuda" if torch.cuda.is_available() else "cpu"

@@ -2,10 +2,7 @@ import torch
 from torch import nn
 from torch.nn import functional as F
 
-from .units import CharacterMapper, get_batch
-from .model_base import LLM_ModelBase
-
-device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+from .device import DEVICE
 
 
 class FeatureActivation(nn.Module):
@@ -52,7 +49,7 @@ class CharacterEmbedder(nn.Module):
         base = self.arange_length
 
         # collect base-'base' digits (least-significant first), ensure at least one digit
-        temp = torch.arange(T, device=device, dtype=torch.long)  # （T,）
+        temp = torch.arange(T, device=DEVICE, dtype=torch.long)  # （T,）
         digits = []
         while True:
             digits.append(temp % base)
@@ -63,7 +60,7 @@ class CharacterEmbedder(nn.Module):
         # process most-significant digit first, carrying via position_carry between digit places
         digits = digits[::-1]
         C = self.position_embedding_table.embedding_dim
-        state = torch.zeros((T, C), device=device)
+        state = torch.zeros((T, C), device=DEVICE)
         for idxs in digits:
             state = self.position_carry(state)
             state = state + self.position_embedding_table(idxs)
@@ -354,7 +351,7 @@ class Block_A2B_Lite(nn.Module):
         self.ffwd = FeedFoward(n_embd=b_embd, active_nums=4 * b_embd)
 
     def forward(self, a, b):
-        b = b + self.sa(a, b)  # 向原特征向量添加修饰\
+        b = b + self.sa(a, b)  # 向原特征向量添加修饰
         b = b + self.ffwd(b)  # 从新向量提取信息
         return b
 
@@ -399,7 +396,7 @@ class Vec2Word(nn.Module):
         B = inference_vec.shape[0]
 
         positions = torch.arange(
-            self.forecast_steps, device=device
+            self.forecast_steps, device=DEVICE
         )  # (forecast_steps, token_dim)
         query_vec = (
             self.position_embedding_table(positions).unsqueeze(0).expand(B, -1, -1)
