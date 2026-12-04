@@ -153,6 +153,11 @@ class TrainEnv:
         self.writer.add_scalar("Loss/train", losses["train"], self.model.iter_n)
         self.writer.add_scalar("Loss/val", losses["val"], self.model.iter_n)
 
+        reg_metrics = getattr(self.model, "last_reg_metrics", None)
+        if reg_metrics:
+            for name, value in reg_metrics.items():
+                self.writer.add_scalar(f"Latent/{name}", value, self.model.iter_n)
+
     def print_training_status(self, losses: dict[str, torch.Tensor]) -> None:
         """打印训练状态"""
         assert self.model is not None, "请先初始化模型"

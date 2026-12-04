@@ -1,5 +1,4 @@
 import pickle
-from pathlib import Path
 
 import torch
 
@@ -18,7 +17,7 @@ def train() -> None:
     model_path = model_dir / "model.pth"
     # ------------
     train_env = model_env.TrainEnv()
-    train_env.setup_tensorboard(Path("/root/tf-logs/llm_recurrent"))
+    train_env.setup_tensorboard(PROJECT_ROOT / "tf-logs" / "llm_recurrent")
 
     if load_model == False:
         with (DATA_BUFFER / "character_mapper.pkl").open("rb") as f:

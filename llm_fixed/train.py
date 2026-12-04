@@ -1,5 +1,4 @@
 import pickle
-from pathlib import Path
 
 from shared import model_env
 from shared.data import CharacterMapper
@@ -16,7 +15,7 @@ def train() -> None:
     model_path = model_dir / "model_1470000.pth"
     # ------------
     train_env = model_env.TrainEnv()
-    train_env.setup_tensorboard(Path("/root/tf-logs/llm_fixed"))
+    train_env.setup_tensorboard(PROJECT_ROOT / "tf-logs" / "llm_fixed")
 
     if load_model == False:
         with (data_dir / "character_mapper.pkl").open("rb") as f:
