@@ -1,2 +1,5 @@
 [tool.pyright]
 reportPrivateImportUsage = "none"
+
+[tool.ruff.format]
+line-ending = "lf"

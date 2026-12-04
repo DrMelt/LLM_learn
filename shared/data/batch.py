@@ -10,24 +10,25 @@ def get_batch(
     target_len: int,
     target_offset: int,
     pad_value: int = 0,
-):
+) -> tuple[torch.Tensor, torch.Tensor]:
     """条目级采样：从 list[torch.Tensor] 中随机选条目，再在条目内随机位置采样。
     若条目长度不足，则用 ``pad_value`` 填充至所需长度。
 
-    采用向量化批量采样：预分配 GPU 张量，减少 Python 循环开销与 CPU-GPU 同步。
+    返回 ``x`` 形状 (batch_size, block_size)，``y`` 形状 (batch_size, target_len)，
+    ``y`` 取 ``x`` 起点偏移 ``target_offset`` 之后的片段。
+    采样流程：预分配输出张量，循环填充后统一移动到 DEVICE。
     """
-    entries: list[torch.Tensor] = data
     min_len = max(block_size, target_offset + target_len)
-    num_entries = len(entries)
+    num_entries = len(data)
 
-    # 预分配目标张量，避免后续 stack + to(DEVICE) 的二次拷贝
+    # 预分配输出张量，避免 stack 造成额外拷贝
     x = torch.full((batch_size, block_size), pad_value, dtype=torch.long)
     y = torch.full((batch_size, target_len), pad_value, dtype=torch.long)
 
     for i in range(batch_size):
-        # 向量化随机选条目，避免 random.choice 的 Python 开销
+        # 随机选择条目索引
         idx = int(torch.randint(num_entries, (1,)).item())
-        entry = entries[idx]
+        entry = data[idx]
         entry_len = entry.size(0)
 
         if entry_len >= min_len:

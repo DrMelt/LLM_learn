@@ -6,7 +6,7 @@ from shared.data import CharacterMapper, get_batch
 from shared.paths import DATA_BUFFER
 
 
-def check_batch():
+def check_batch() -> None:
     # 构造一个 CharacterMapper，用于编码文本
     mapper = CharacterMapper(chars_in="abcdefghijklmnopqrstuvwxyz")
 
@@ -54,12 +54,12 @@ def check_batch():
         print(f"  x (decoded): {mapper.decode(xi)!r}")
         print(f"  y (decoded): {mapper.decode(yi)!r}")
 
-        # 高亮显示填充部分
+        # 统计 pad 数量
         pad_count = sum(1 for v in xi if v == pad_value)
         if pad_count:
-            print(f"  -> 包含 {pad_count} 个填充位 (PAD)")
+            print(f"  -> 包含 {pad_count} 个 pad (PAD)")
 
-        # 验证 y 是否是 x 的偏移
+        # 校验 y 与 x 的偏移关系
         for j, y_idx in enumerate(yi):
             expected = xi[target_offset + j]
             if y_idx != expected:
@@ -67,7 +67,7 @@ def check_batch():
         print()
 
 
-def check_pretrain_t2t_mini():
+def check_pretrain_t2t_mini() -> None:
     """检查 pretrain_t2t_mini 数据集的读取和采样，数据来自 data_buffer。"""
     buffer_dir = DATA_BUFFER / "pretrain_t2t_mini"
 
@@ -83,7 +83,7 @@ def check_pretrain_t2t_mini():
     val_data: list[torch.Tensor] = torch.load(
         buffer_dir / "val_data.pt", weights_only=False
     )
-    print(f"加载完成 — 训练集 {len(train_data)} 条, 验证集 {len(val_data)} 条")
+    print(f"加载完成 — 训练集 {len(train_data)} 个条目, 验证集 {len(val_data)} 个条目")
 
     print(
         f"训练集长度分布: min={min(e.size(0) for e in train_data)}, "
@@ -126,7 +126,7 @@ def check_pretrain_t2t_mini():
         print(f"  x 前 30 字符: {mapper.decode(xi[:30])!r}")
         print(f"  y 前 30 字符: {mapper.decode(yi[:30])!r}")
         if pad_count:
-            print(f"  -> 包含 {pad_count} 个填充位")
+            print(f"  -> 包含 {pad_count} 个 pad")
         print()
 
 

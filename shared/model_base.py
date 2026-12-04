@@ -5,12 +5,25 @@ from .data import CharacterMapper, get_batch
 
 
 class LLM_ModelBase(nn.Module):
+    """字符级语言模型基类。
+
+    子类必须实现 ``forward`` 与 ``_target_offset_func``：
+    ``forward`` 输入 (B, T) 字符索引，返回 logits 与 loss，未传 targets 时 loss 为 None；
+    ``_target_offset_func`` 给出目标片段相对输入起点的偏移；
+    ``out_nums`` 是每个样本的 forecast step 数。
+    """
+
     def __init__(self, vocab_map: CharacterMapper, out_nums: int):
         super().__init__()
         self.iter_n: int = 0
 
         self.vocab_map: CharacterMapper = vocab_map
         self.out_nums: int = out_nums
+
+    def forward(
+        self, idx: torch.Tensor, targets: torch.Tensor | None = None
+    ) -> tuple[torch.Tensor, torch.Tensor | None]:
+        raise NotImplementedError("forward method must be implemented in subclass")
 
     def train_step(
         self,
@@ -19,13 +32,13 @@ class LLM_ModelBase(nn.Module):
         batch_size: int,
         optimizer: torch.optim.Optimizer,
         scheduler: torch.optim.lr_scheduler.LRScheduler,
-    ):
+    ) -> None:
         raise NotImplementedError("train_step method must be implemented in subclass")
 
     def generate(
         self, idx: torch.Tensor, max_new_tokens: int, temperature: float = 1.0
     ) -> torch.Tensor:
-        # idx is (B, T) array of indices in the current context
+        # idx 形状 (B, T)，当前上下文的字符索引
         raise NotImplementedError("generate method must be implemented in subclass")
 
     def _target_offset_func(self, block_size: int) -> int:
@@ -41,15 +54,18 @@ class LLM_ModelBase(nn.Module):
         eval_iters: int,
         train_data: list[torch.Tensor],
         val_data: list[torch.Tensor],
-    ):
-        out = {}
+    ) -> dict[str, torch.Tensor]:
+        out: dict[str, torch.Tensor] = {}
         self.eval()
-        block_size_samples = torch.linspace(
-            block_size_range[0],
-            block_size_range[1],
-            steps=eval_iters,
-            dtype=torch.int32,
-        ).tolist()
+        block_size_samples: list[int] = [
+            int(v)
+            for v in torch.linspace(
+                block_size_range[0],
+                block_size_range[1],
+                steps=eval_iters,
+                dtype=torch.int32,
+            ).tolist()
+        ]
         data = {"train": train_data, "val": val_data}
         for split in ["train", "val"]:
             losses = torch.zeros(eval_iters)
@@ -62,6 +78,7 @@ class LLM_ModelBase(nn.Module):
                     target_offset=self._target_offset_func(block_size_samples[k]),
                 )
                 _, loss = self(X, Y)
+                assert loss is not None
                 losses[k] = loss.item()
             out[split] = losses.mean()
         self.train()

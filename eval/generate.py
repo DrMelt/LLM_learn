@@ -8,13 +8,13 @@ from shared.model_base import LLM_ModelBase
 from shared.paths import PROJECT_ROOT
 
 
-def parse_args():
+def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="加载模型并生成续写文本")
     parser.add_argument(
         "--model",
         type=Path,
         default=PROJECT_ROOT / "llm_fixed" / "model" / "model_160000.pth",
-        help="模型检查点路径，相对路径按项目根解析",
+        help="模型文件路径，相对路径按项目根解析",
     )
     parser.add_argument(
         "--prompt",
@@ -36,7 +36,7 @@ def resolve(path: Path) -> Path:
     return path if path.is_absolute() else PROJECT_ROOT / path
 
 
-def main():
+def main() -> None:
     args = parse_args()
     model: LLM_ModelBase = (
         torch.load(resolve(args.model), weights_only=False).to(DEVICE).eval()

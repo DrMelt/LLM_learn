@@ -1,4 +1,4 @@
-from typing import Iterable
+from collections.abc import Iterable
 
 
 class CharacterMapper:
@@ -10,6 +10,14 @@ class CharacterMapper:
     - 索引 2 … ``reserved_slots-1`` : ``<RESERVED_n>`` — 占位符，供后续扩展
     - 索引 ``reserved_slots`` … : 实际字符
     """
+
+    max_vocab_size: int
+    reserved_slots: int
+    pad_token: str
+    unk_token: str
+    chars: list[str]
+    stoi: dict[str, int]
+    itos: dict[int, str]
 
     def __init__(
         self,

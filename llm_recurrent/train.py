@@ -10,7 +10,7 @@ from shared.paths import DATA_BUFFER, PROJECT_ROOT
 from .llm_recurrent import LLMRecurrentModel
 
 
-def train():
+def train() -> None:
     model_dir = PROJECT_ROOT / "llm_recurrent" / "model"
     torch.set_float32_matmul_precision("high")
     # hyperparameters

@@ -8,7 +8,7 @@ from shared.paths import DATA_BUFFER, PROJECT_ROOT
 from .llm_fixed import LLMFixedModel
 
 
-def train():
+def train() -> None:
     model_dir = PROJECT_ROOT / "llm_fixed" / "model"
     data_dir = DATA_BUFFER / "pretrain_t2t_mini"
     # hyperparameters

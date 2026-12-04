@@ -1,8 +1,7 @@
 import random
-from typing import Optional
 
 import torch
-import torch.nn as nn
+from torch import nn
 from torch.nn import functional as F
 
 from shared import module
@@ -13,6 +12,8 @@ from shared.module import ForgetModule
 
 
 class LLMFixedBlock(nn.Module):
+    """inference_vec 块：遗忘门控、跨序列注意力、无因果掩码自注意力依次处理 inference_vec。"""
+
     def __init__(self, a_embd: int, b_embd: int, head_nums: int, head_size: int):
         super().__init__()
         self.adaptive_norm = ForgetModule(vec_dim=b_embd)
@@ -26,7 +27,7 @@ class LLMFixedBlock(nn.Module):
             n_embd=b_embd, n_head=head_nums, head_size=head_size
         )
 
-    def forward(self, a, b):
+    def forward(self, a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
         b = self.adaptive_norm(b)
         b = self.block_a2b(a, b)
         b = self.block_self(b)
@@ -50,13 +51,15 @@ class LLMFixedBlocks(nn.Module):
             ]
         )
 
-    def forward(self, a, b):
+    def forward(self, a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
         for layer in self.layers:
             b = layer(a, b)
         return b
 
 
 class LLMFixedModel(LLM_ModelBase):
+    """字符序列预测模型：输入 (B, T) 字符索引，输出 out_nums 个 forecast step 的 logits。"""
+
     def __init__(
         self,
         vocab_map: CharacterMapper,
@@ -73,17 +76,17 @@ class LLMFixedModel(LLM_ModelBase):
             out_nums=forecast_steps,
         )
         self.out_nums = forecast_steps
-        self.token_embd = token_embd
-        self.info_n_embd = infer_dim
-        self.infer_vec_nums = infer_vec_nums
+        self.token_embd: int = token_embd
+        self.info_n_embd: int = infer_dim
+        self.infer_vec_nums: int = infer_vec_nums
         self.register_buffer("infer_arange", torch.arange(infer_vec_nums))
-        self.infer_vec_embedder = nn.Embedding(infer_vec_nums, infer_dim)
-        # each token directly reads off the logits for the next token from a lookup table
-        self.embedder = module.CharacterEmbedder(
+        self.infer_vec_embedder: nn.Embedding = nn.Embedding(infer_vec_nums, infer_dim)
+        # 字符嵌入：字符索引查表得到向量
+        self.embedder: module.CharacterEmbedder = module.CharacterEmbedder(
             vocab_size=vocab_map.max_vocab_size, n_embd=token_embd
         )
 
-        self.blocks = LLMFixedBlocks(
+        self.blocks: LLMFixedBlocks = LLMFixedBlocks(
             n_layer=n_layer,
             head_nums=head_nums,
             head_size=head_size,
@@ -91,7 +94,7 @@ class LLMFixedModel(LLM_ModelBase):
             b_embd=infer_dim,
         )
 
-        self.vec_to_word = module.Vec2Word(
+        self.vec_to_word: module.Vec2Word = module.Vec2Word(
             infer_embd_dim=infer_dim,
             token_dim=token_embd,
             vocab_size=vocab_map.max_vocab_size,
@@ -102,11 +105,11 @@ class LLMFixedModel(LLM_ModelBase):
             "infer_vec_weight",
             torch.arange(1, self.out_nums + 1, device=DEVICE).flip(0).view(1, -1)
             / self.out_nums,
-        )  # (1, out_nums)
+        )  # (1, out_nums)，首个 forecast step 权重为 1，越靠后越小
 
         self.apply(self._init_weights)
 
-    def _init_weights(self, module: nn.Module):
+    def _init_weights(self, module: nn.Module) -> None:
         if isinstance(module, nn.Linear):
             torch.nn.init.xavier_uniform_(module.weight)
             if module.bias is not None:
@@ -120,26 +123,28 @@ class LLMFixedModel(LLM_ModelBase):
                 torch.nn.init.zeros_(module.bias)
 
     def _target_offset_func(self, block_size: int) -> int:
+        """目标片段从上下文之后开始。"""
         return block_size
 
     def forward(
-        self, idx: torch.Tensor, targets: Optional[torch.Tensor] = None
-    ) -> tuple[torch.Tensor, Optional[torch.Tensor]]:
+        self, idx: torch.Tensor, targets: torch.Tensor | None = None
+    ) -> tuple[torch.Tensor, torch.Tensor | None]:
         B, _ = idx.shape
 
         inference_vec = self.infer_vec_embedder(
             self.get_buffer("infer_arange")
-        )  # (info_vec_size, info_n_embd)
+        )  # (infer_vec_nums, infer_dim)
         inference_vec = inference_vec.unsqueeze(0).expand(
             B, -1, -1
-        )  # (B, info_vec_size, info_n_embd)
-        token_vec = self.embedder.embed(idx)  # (B,T,C)
+        )  # (B, infer_vec_nums, infer_dim)
+        token_vec = self.embedder.embed(idx)  # (B, T, C)
 
         inference_vec = self.blocks(
             token_vec, inference_vec
-        )  # (B, info_vec_size, info_n_embd)
-        logits = self.vec_to_word(inference_vec)  # (B, vocab_size)
+        )  # (B, infer_vec_nums, infer_dim)
+        logits = self.vec_to_word(inference_vec)  # (B, out_nums, vocab_size)
 
+        loss: torch.Tensor | None
         if targets is None:
             loss = None
         else:
@@ -157,8 +162,8 @@ class LLMFixedModel(LLM_ModelBase):
         self, idx: torch.Tensor, max_new_tokens: int, temperature: float = 1.0
     ) -> torch.Tensor:
         for _ in range(max_new_tokens):
-            logits, loss = self(idx)
-            logits = logits[:, 0, :]  # (B, vocab_size)
+            logits, _ = self(idx)
+            logits = logits[:, 0, :]  # 第 0 个 forecast step (B, vocab_size)
             probs = F.softmax(logits / temperature, dim=-1)  # (B, vocab_size)
             idx_next = torch.multinomial(probs, num_samples=1)  # (B, 1)
             idx = torch.cat((idx, idx_next), dim=1)  # (B, T+1)
@@ -171,7 +176,8 @@ class LLMFixedModel(LLM_ModelBase):
         batch_size: int,
         optimizer: torch.optim.Optimizer,
         scheduler: torch.optim.lr_scheduler.LRScheduler,
-    ):
+    ) -> None:
+        """随机采样上下文长度，执行一次参数更新。"""
         data_sample_len = random.randint(1, max_data_len)
         xb, yb = get_batch(
             data=data,
@@ -181,6 +187,7 @@ class LLMFixedModel(LLM_ModelBase):
             target_offset=data_sample_len,
         )
         _, loss = self(xb, yb)
+        assert loss is not None
         loss = loss * (data_sample_len / (data_sample_len + 8.0))
         optimizer.zero_grad()
         loss.backward()

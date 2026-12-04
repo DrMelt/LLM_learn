@@ -1,5 +1,6 @@
 import json
 import pickle
+from typing import Any
 
 import torch
 
@@ -7,7 +8,8 @@ from shared.data import CharacterMapper
 from shared.paths import DATA_BUFFER, INPUTS
 
 
-def main():
+def main() -> None:
+    """读取 pretrain_t2t.jsonl 的 text 字段，产出词表与训练、验证张量列表。"""
     jsonl_path = INPUTS / "pretrain_t2t.jsonl"
 
     all_texts: list[str] = []
@@ -16,7 +18,7 @@ def main():
             line = line.strip()
             if not line:
                 continue
-            obj = json.loads(line)
+            obj: dict[str, Any] = json.loads(line)
             all_texts.append(obj.get("text", ""))
 
     # 按条目数切分训练集和验证集
@@ -25,10 +27,10 @@ def main():
     text_val_entries = all_texts[split_idx:]
 
     # 收集所有字符构建词表
-    all_chars = set()
+    all_chars: set[str] = set()
     for text in all_texts:
         all_chars.update(text)
-    character_mapper = CharacterMapper(chars_in=all_chars)
+    character_mapper: CharacterMapper = CharacterMapper(chars_in=all_chars)
 
     # 每个条目独立编码为张量，保持列表结构
     train_data = [

@@ -1,17 +1,17 @@
 import torch
-import torch.nn as nn
+from torch import nn
 from torch.nn import functional as F
 
 # hyperparameters
-batch_size = 1  # how many independent sequences will we process in parallel?
-block_size = 8  # what is the maximum context length for predictions?
-max_iters = 3000
-eval_interval = 300
-learning_rate = 1e-2
-device = "cuda" if torch.cuda.is_available() else "cpu"
-eval_iters = 200
-n_embd = 64
-n_k_q = 16
+batch_size: int = 1  # how many independent sequences will we process in parallel?
+block_size: int = 8  # what is the maximum context length for predictions?
+max_iters: int = 3000
+eval_interval: int = 300
+learning_rate: float = 1e-2
+device: str = "cuda" if torch.cuda.is_available() else "cpu"
+eval_iters: int = 200
+n_embd: int = 64
+n_k_q: int = 16
 # ------------
 
 with open("input.txt", "r", encoding="utf-8") as f:
@@ -40,7 +40,7 @@ val_data = data[n:]
 
 
 # data loading
-def get_batch(split):
+def get_batch(split: str) -> tuple[torch.Tensor, torch.Tensor]:
     # generate a small batch of data of inputs x and targets y
     data = train_data if split == "train" else val_data
     ix = torch.randint(len(data) - block_size, (batch_size,))
@@ -51,14 +51,15 @@ def get_batch(split):
 
 
 @torch.no_grad()
-def estimate_loss():
-    out = {}
+def estimate_loss() -> dict[str, torch.Tensor]:
+    out: dict[str, torch.Tensor] = {}
     model.eval()
     for split in ["train", "val"]:
         losses = torch.zeros(eval_iters)
         for k in range(eval_iters):
             X, Y = get_batch(split)
-            logits, loss = model(X, Y)
+            _, loss = model(X, Y)
+            assert loss is not None
             losses[k] = loss.item()
         out[split] = losses.mean()
     model.train()
@@ -67,7 +68,7 @@ def estimate_loss():
 
 # super simple bigram model
 class BigramLanguageModel(nn.Module):
-    def __init__(self, vocab_size):
+    def __init__(self, vocab_size: int):
         super().__init__()
         # each token directly reads off the logits for the next token from a lookup table
         self.token_embedding_table = nn.Embedding(vocab_size, n_embd)
@@ -80,7 +81,9 @@ class BigramLanguageModel(nn.Module):
 
         self.lm_head = nn.Linear(n_embd, vocab_size)
 
-    def forward(self, idx, targets=None):
+    def forward(
+        self, idx: torch.Tensor, targets: torch.Tensor | None = None
+    ) -> tuple[torch.Tensor, torch.Tensor | None]:
         B, T = idx.shape
 
         # idx and targets are both (B,T) tensor of integers
@@ -109,7 +112,7 @@ class BigramLanguageModel(nn.Module):
 
         return out, loss
 
-    def generate(self, idx, max_new_tokens):
+    def generate(self, idx: torch.Tensor, max_new_tokens: int) -> torch.Tensor:
         # idx is (B, T) array of indices in the current context
         for _ in range(max_new_tokens):
             # get the predictions
@@ -132,7 +135,6 @@ model = model.to(device)
 optimizer = torch.optim.AdamW(model.parameters(), lr=learning_rate)
 
 for iter in range(max_iters):
-
     # every once in a while evaluate the loss on train and val sets
     if iter % eval_interval == 0:
         losses = estimate_loss()

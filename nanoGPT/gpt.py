@@ -1,10 +1,8 @@
 import os
 from pathlib import Path
-from typing import Optional
 
 import torch
-import torch.nn as nn
-import numpy as np
+from torch import nn
 from torch.nn import functional as F
 from torch.utils.tensorboard import SummaryWriter
 
@@ -15,7 +13,6 @@ device = "cuda" if torch.cuda.is_available() else "cpu"
 
 
 class GPTLanguageModel(nn.Module):
-
     def __init__(
         self,
         vocab_map: CharacterMapper,
@@ -25,27 +22,27 @@ class GPTLanguageModel(nn.Module):
         block_size: int,
     ):
         super().__init__()
-        self.block_size = block_size
-        self.mapper = vocab_map
+        self.block_size: int = block_size
+        self.mapper: CharacterMapper = vocab_map
         # each token directly reads off the logits for the next token from a lookup table
-        self.embedder = CharacterEmbedder(
+        self.embedder: CharacterEmbedder = CharacterEmbedder(
             vocab_size=vocab_map.max_vocab_size, n_embd=n_embd
         )
-        self.blocks = nn.Sequential(
+        self.blocks: nn.Sequential = nn.Sequential(
             *[
                 Block(n_embd=n_embd, n_head=n_head, block_size=block_size)
                 for _ in range(n_layer)
             ]
         )
         # self.layer_norm = nn.LayerNorm(n_embd)  # final layer norm
-        self.vec_to_word = nn.Linear(n_embd, vocab_map.max_vocab_size)
+        self.vec_to_word: nn.Linear = nn.Linear(n_embd, vocab_map.max_vocab_size)
 
         self.register_buffer("loss_weight", torch.arange(block_size) / block_size)
 
         # better init, not covered in the original GPT video, but important, will cover in followup video
         self.apply(self._init_weights)
 
-    def _init_weights(self, module: nn.Module):
+    def _init_weights(self, module: nn.Module) -> None:
         if isinstance(module, nn.Linear):
             torch.nn.init.normal_(module.weight, mean=0.0, std=0.02)
             if module.bias is not None:
@@ -54,8 +51,8 @@ class GPTLanguageModel(nn.Module):
             torch.nn.init.normal_(module.weight, mean=0.0, std=0.02)
 
     def forward(
-        self, idx: torch.Tensor, targets: Optional[torch.Tensor] = None
-    ) -> tuple[torch.Tensor, Optional[torch.Tensor]]:
+        self, idx: torch.Tensor, targets: torch.Tensor | None = None
+    ) -> tuple[torch.Tensor, torch.Tensor | None]:
         B, T = idx.shape
 
         x = self.embedder(idx)  # (B,T,C)
@@ -109,7 +106,7 @@ if __name__ == "__main__":
     text_train, text_val = read_files(Path("inputs"), train_p=0.9)
     # here are all the unique characters that occur in this text
 
-    chars = sorted(list(set(text_train + text_val)))
+    chars: list[str] = sorted(list(set(text_train + text_val)))
     character_mapper = CharacterMapper(chars_in=chars)
 
     print("vocab size:", character_mapper.max_vocab_size)
@@ -120,15 +117,15 @@ if __name__ == "__main__":
     #     n_layer=4,
     #     block_size=block_size,
     # ).to(device)
-    model = torch.load("model.pth", weights_only=False).to(device)
+    model: GPTLanguageModel = torch.load("model.pth", weights_only=False).to(device)
 
     # Train and test splits（按条目封装为 list[torch.Tensor]）
-    train_data = [
+    train_data: list[torch.Tensor] = [
         torch.tensor(
             character_mapper.encode(text_train), dtype=torch.long, device=device
         )
     ]
-    val_data = [
+    val_data: list[torch.Tensor] = [
         torch.tensor(character_mapper.encode(text_val), dtype=torch.long, device=device)
     ]
 

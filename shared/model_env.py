@@ -1,31 +1,33 @@
-import torch
 from pathlib import Path
-from typing import Dict, Optional
+from typing import cast
 
+import torch
+from torch.optim.lr_scheduler import LRScheduler
 from torch.utils.tensorboard import SummaryWriter
 from torchinfo import summary
-from torch.optim.lr_scheduler import LRScheduler
 
 from .device import DEVICE
 from .model_base import LLM_ModelBase
 
 
 class TrainEnv:
+    """训练流程封装：持有模型、优化器、学习率调度器、数据与 TensorBoard 记录器。"""
+
     def __init__(
         self,
     ):
-        self.device = DEVICE
-        self.model: Optional[LLM_ModelBase] = None
-        self.optimizer: Optional[torch.optim.Optimizer] = None
-        self.scheduler: Optional[LRScheduler] = None
-        self.writer: Optional[SummaryWriter] = None
-        self.train_data: Optional[list[torch.Tensor]] = None
-        self.val_data: Optional[list[torch.Tensor]] = None
+        self.device: torch.device = DEVICE
+        self.model: LLM_ModelBase | None = None
+        self.optimizer: torch.optim.Optimizer | None = None
+        self.scheduler: LRScheduler | None = None
+        self.writer: SummaryWriter | None = None
+        self.train_data: list[torch.Tensor] | None = None
+        self.val_data: list[torch.Tensor] | None = None
 
     def set_model(
         self,
         model: LLM_ModelBase,
-    ):
+    ) -> LLM_ModelBase:
         self.model = model
         assert self.model is not None, "Model is not set"
         self.model.to(self.device).train()
@@ -33,7 +35,7 @@ class TrainEnv:
 
     def load_model(self, model_path: Path) -> LLM_ModelBase:
         """从文件加载模型"""
-        self.model = torch.load(model_path, weights_only=False)
+        self.model = cast(LLM_ModelBase, torch.load(model_path, weights_only=False))
         assert self.model is not None, "Model loading failed"
         self.model.to(self.device).train()
         return self.model
@@ -45,7 +47,7 @@ class TrainEnv:
         cos_T_0: int,
         cos_T_mult: int,
         cos_eta_min: float,
-    ):
+    ) -> tuple[torch.optim.Optimizer, LRScheduler]:
         """设置优化器和学习率调度器"""
         assert self.model is not None, "Model is not set"
 
@@ -76,13 +78,15 @@ class TrainEnv:
 
         return self.optimizer, self.scheduler
 
-    def load_data(self, train_data_path: Path, val_data_path: Path):
+    def load_data(
+        self, train_data_path: Path, val_data_path: Path
+    ) -> tuple[list[torch.Tensor], list[torch.Tensor]]:
         """加载训练和验证数据（list[torch.Tensor]）"""
-        self.train_data = torch.load(train_data_path)
-        self.val_data = torch.load(val_data_path)
+        self.train_data = cast(list[torch.Tensor], torch.load(train_data_path))
+        self.val_data = cast(list[torch.Tensor], torch.load(val_data_path))
         return self.train_data, self.val_data
 
-    def setup_tensorboard(self, log_dir: Path):
+    def setup_tensorboard(self, log_dir: Path) -> SummaryWriter:
         """设置 TensorBoard 日志记录"""
         self.writer = SummaryWriter(log_dir)
         return self.writer
@@ -91,7 +95,7 @@ class TrainEnv:
         self,
         batch_size: int,
         max_data_len: int = 512,
-    ):
+    ) -> None:
         """执行单步训练"""
         assert self.model is not None, "Model is not set"
         assert self.train_data is not None, "Train data is not set"
@@ -110,8 +114,8 @@ class TrainEnv:
         self,
         batch_size: int,
         eval_iters: int,
-        block_size_range: tuple,
-    ) -> Dict[str, float]:
+        block_size_range: tuple[int, int],
+    ) -> dict[str, torch.Tensor]:
         """评估模型在训练集和验证集上的损失"""
         assert (
             self.model is not None
@@ -128,8 +132,8 @@ class TrainEnv:
         )
         return losses
 
-    def save_model(self, save_dir: Path = Path("model")):
-        """保存模型检查点"""
+    def save_model(self, save_dir: Path = Path("model")) -> None:
+        """保存模型文件"""
         assert self.model is not None, "没有可保存的模型"
 
         save_dir.mkdir(exist_ok=True)
@@ -137,7 +141,7 @@ class TrainEnv:
         torch.save(self.model, model_path)
         print(f"模型已保存到 {model_path}")
 
-    def log_metrics(self, losses: Dict[str, float]):
+    def log_metrics(self, losses: dict[str, torch.Tensor]) -> None:
         """记录训练指标到 TensorBoard"""
         assert self.writer is not None, "请先调用 setup_tensorboard"
         assert self.model is not None, "请先初始化模型"
@@ -149,7 +153,7 @@ class TrainEnv:
         self.writer.add_scalar("Loss/train", losses["train"], self.model.iter_n)
         self.writer.add_scalar("Loss/val", losses["val"], self.model.iter_n)
 
-    def print_training_status(self, losses: Dict[str, float]):
+    def print_training_status(self, losses: dict[str, torch.Tensor]) -> None:
         """打印训练状态"""
         assert self.model is not None, "请先初始化模型"
         assert self.scheduler is not None, "请先初始化学习率调度器"
@@ -160,7 +164,7 @@ class TrainEnv:
             f"step {self.model.iter_n}\t{lr_str}\t train loss {losses['train']:.4e}\t val loss {losses['val']:.4e}"
         )
 
-    def model_summary(self, input_size: tuple, depth: int = 3):
+    def model_summary(self, input_size: tuple[int, ...], depth: int = 3) -> None:
         """打印模型摘要信息"""
         assert self.model is not None, "请先初始化模型"
 
@@ -180,7 +184,7 @@ class TrainEnv:
         eval_iters: int,
         max_data_len: int,
         save_dir: Path,
-    ):
+    ) -> None:
         assert self.model is not None, "请先初始化模型"
 
         while True:
