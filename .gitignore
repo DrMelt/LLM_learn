@@ -1,10 +1,11 @@
-.vscode
-__pycache__
+.vscode/
+__pycache__/
 
-inputs
-data_buffer
+inputs/
+data_buffer/
 model
 forecast.txt
-tf-logs
+tf-logs/
 *.pth
 
+tmp/

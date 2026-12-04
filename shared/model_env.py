@@ -1,3 +1,4 @@
+import re
 from pathlib import Path
 from typing import cast
 
@@ -8,6 +9,23 @@ from torchinfo import summary
 
 from .device import DEVICE
 from .model_base import LLM_ModelBase
+
+MODEL_FILE_PATTERN: re.Pattern[str] = re.compile(r"^model_(\d+)\.pth$")
+
+
+def latest_model_path(model_dir: Path) -> Path:
+    """返回 ``model_dir`` 中 iter 最大的 ``model_{iter}.pth``，用于断点续训。"""
+    candidates: list[tuple[int, Path]] = []
+    for path in model_dir.glob("model_*.pth"):
+        match = MODEL_FILE_PATTERN.match(path.name)
+        if match is not None:
+            candidates.append((int(match.group(1)), path))
+
+    if not candidates:
+        raise FileNotFoundError(
+            f"{model_dir} 中没有 model_{{iter}}.pth 形式的 checkpoint"
+        )
+    return max(candidates, key=lambda item: item[0])[1]
 
 
 class TrainEnv:
@@ -39,6 +57,10 @@ class TrainEnv:
         assert self.model is not None, "Model loading failed"
         self.model.to(self.device).train()
         return self.model
+
+    def load_latest_model(self, save_dir: Path) -> LLM_ModelBase:
+        """加载 ``save_dir`` 中 iter 最大的 checkpoint，用于断点续训。"""
+        return self.load_model(model_path=latest_model_path(save_dir))
 
     def setup_optimizers(
         self,

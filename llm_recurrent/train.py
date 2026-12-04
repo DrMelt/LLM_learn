@@ -11,16 +11,16 @@ from .llm_recurrent import LLMRecurrentModel
 
 def train() -> None:
     model_dir = PROJECT_ROOT / "llm_recurrent" / "model"
+    data_dir = DATA_BUFFER / "pretrain_t2t_mini"
     torch.set_float32_matmul_precision("high")
     # hyperparameters
-    load_model = False
-    model_path = model_dir / "model.pth"
+    load_model = False  # True 时从 model_dir 中 iter 最大的 checkpoint 断点续训
     # ------------
     train_env = model_env.TrainEnv()
     train_env.setup_tensorboard(PROJECT_ROOT / "tf-logs" / "llm_recurrent")
 
     if load_model == False:
-        with (DATA_BUFFER / "character_mapper.pkl").open("rb") as f:
+        with (data_dir / "character_mapper.pkl").open("rb") as f:
             character_mapper: CharacterMapper = pickle.load(f)
         model = LLMRecurrentModel(
             character_mapper,
@@ -34,7 +34,7 @@ def train() -> None:
         )
         train_env.set_model(model)
     else:
-        train_env.load_model(model_path=model_path)
+        train_env.load_latest_model(save_dir=model_dir)
     train_env.model_summary(input_size=(1, 512))
 
     train_env.setup_optimizers(
@@ -46,8 +46,8 @@ def train() -> None:
     )
 
     train_env.load_data(
-        DATA_BUFFER / "train_data.pt",
-        DATA_BUFFER / "val_data.pt",
+        data_dir / "train_data.pt",
+        data_dir / "val_data.pt",
     )
 
     train_env.train_loop(

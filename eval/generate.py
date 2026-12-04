@@ -13,8 +13,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--model",
         type=Path,
-        default=PROJECT_ROOT / "llm_fixed" / "model" / "model_160000.pth",
-        help="模型文件路径，相对路径按项目根解析",
+        required=True,
+        help="模型文件路径（.pth），相对路径按项目根解析",
     )
     parser.add_argument(
         "--prompt",
@@ -38,6 +38,8 @@ def resolve(path: Path) -> Path:
 
 def main() -> None:
     args = parse_args()
+    if args.temperature <= 0:
+        raise ValueError(f"--temperature 必须大于 0，当前为 {args.temperature}")
     model: LLM_ModelBase = (
         torch.load(resolve(args.model), weights_only=False).to(DEVICE).eval()
     )
@@ -49,13 +51,13 @@ def main() -> None:
         device=DEVICE,
     ).view(1, -1)
 
-    output = character_mapper.decode(
-        model.generate(
+    with torch.no_grad():
+        generated = model.generate(
             context,
             max_new_tokens=args.max_new_tokens,
             temperature=args.temperature,
         )[0].tolist()
-    )
+    output = character_mapper.decode(generated)
     resolve(args.out).write_text(output, encoding="utf-8")
 
 

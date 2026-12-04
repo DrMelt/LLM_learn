@@ -11,8 +11,7 @@ def train() -> None:
     model_dir = PROJECT_ROOT / "llm_fixed" / "model"
     data_dir = DATA_BUFFER / "pretrain_t2t_mini"
     # hyperparameters
-    load_model = False
-    model_path = model_dir / "model_1470000.pth"
+    load_model = False  # True 时从 model_dir 中 iter 最大的 checkpoint 断点续训
     # ------------
     train_env = model_env.TrainEnv()
     train_env.setup_tensorboard(PROJECT_ROOT / "tf-logs" / "llm_fixed")
@@ -32,7 +31,7 @@ def train() -> None:
         )
         train_env.set_model(model)
     else:
-        train_env.load_model(model_path=model_path)
+        train_env.load_latest_model(save_dir=model_dir)
     train_env.model_summary(input_size=(1, 512))
 
     train_env.setup_optimizers(

@@ -16,8 +16,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--model",
         type=Path,
-        default=PROJECT_ROOT / "llm_translator" / "model" / "model.pth",
-        help="模型文件路径，相对路径按项目根解析",
+        required=True,
+        help="模型文件路径（.pth），相对路径按项目根解析",
     )
     parser.add_argument(
         "--data-dir",
