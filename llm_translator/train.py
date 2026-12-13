@@ -11,7 +11,7 @@ def train() -> None:
     model_dir = PROJECT_ROOT / "llm_translator" / "model"
     data_dir = DATA_BUFFER / "pretrain_t2t_mini"
     # hyperparameters
-    load_model = False  # True 时从 model_dir 中 iter 最大的 checkpoint 断点续训
+    load_model = False  # True 时从 model_dir 中 iter 最大的 checkpoint 断点续训；旧结构不兼容
     # ------------
     train_env = model_env.TrainEnv()
     train_env.setup_tensorboard(PROJECT_ROOT / "tf-logs" / "llm_translator")
@@ -21,26 +21,26 @@ def train() -> None:
             character_mapper: CharacterMapper = pickle.load(f)
         model = LLMTranslatorModel(
             character_mapper,
-            token_embd=192,
-            latent_dim=384,
+            n_embd=192,
             head_nums=4,
             n_layer_encode=2,
-            n_layer_translate=2,
-            n_layer_language=4,
-            latent_nums=32,
-            forecast_steps=4,
-            max_data_len=512,
-            latent_loss_weight=0.1,
+            n_layer_decode=4,
+            max_latent_len=64,
+            max_data_len=128,
+            stop_threshold=0.5,
+            stop_warmup_iters=2000,
+            stop_cost=0.5,
+            stop_mask_temperature=4.0,
             latent_variance_weight=0.1,
             latent_covariance_weight=0.01,
-            latent_contrast_weight=0.1,
+            latent_norm_weight=0.0,
             variance_target=0.2,
-            contrast_temperature=0.1,
+            human_stop_weight=0.1,
         )
         train_env.set_model(model)
     else:
         train_env.load_latest_model(save_dir=model_dir)
-    train_env.model_summary(input_size=(1, 512))
+    train_env.model_summary(input_size=(1, 128))
 
     train_env.setup_optimizers(
         learning_rate=2e-4,
@@ -58,12 +58,12 @@ def train() -> None:
     train_env.train_loop(
         save_iters=10000,
         eval_interval=1000,
-        batch_size=128,  # 单 micro-batch 的批大小，显存峰值约 3.5 GiB
+        batch_size=16,  # 第二段在完整上下文上输出词表分布，单批显存需求高于旧结构
         eval_iters=10,
-        max_data_len=512,
+        max_data_len=128,
         save_dir=model_dir,
-        accum_steps=4,  # 梯度累积步数，有效 batch = 128 * 4 = 512
-        eval_batch_size=32,  # 评估用更小的批，避免评估阶段显存峰值
+        accum_steps=32,  # 有效 batch = 16 * 32 = 512
+        eval_batch_size=8,
     )
 
 

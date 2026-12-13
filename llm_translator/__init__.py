@@ -1,17 +1,8 @@
-from .llm_translator import (
-    CharLanguageEncoder,
-    EfficientLanguageBlocks,
-    LanguageTranslator,
-    LatentNextStepPredictor,
-    LatentRegularizer,
-    LLMTranslatorModel,
-)
+from .llm_translator import EfficientVectorRegularizer, LLMTranslatorModel
+from .prior import EfficientPrior
 
 __all__ = [
-    "CharLanguageEncoder",
-    "EfficientLanguageBlocks",
+    "EfficientPrior",
+    "EfficientVectorRegularizer",
     "LLMTranslatorModel",
-    "LanguageTranslator",
-    "LatentNextStepPredictor",
-    "LatentRegularizer",
 ]

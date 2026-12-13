@@ -1,18 +1,16 @@
 import argparse
-import pickle
 from pathlib import Path
 
 import torch
-from torch.nn import functional as F
 
 from llm_translator import LLMTranslatorModel
-from shared.data import CharacterMapper, get_batch
+from shared.data import get_autoencode_batch
 from shared.device import DEVICE
 from shared.paths import DATA_BUFFER, PROJECT_ROOT
 
 
 def parse_args() -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description="检查高效语言向量的位置区分与维度利用")
+    parser = argparse.ArgumentParser(description="检查高效语言长度与向量利用")
     parser.add_argument(
         "--model",
         type=Path,
@@ -23,7 +21,7 @@ def parse_args() -> argparse.Namespace:
         "--data-dir",
         type=Path,
         default=DATA_BUFFER / "pretrain_t2t_mini",
-        help="包含 character_mapper.pkl 与数据张量的目录",
+        help="包含数据张量的目录",
     )
     parser.add_argument("--split", choices=["train", "val"], default="val")
     parser.add_argument("--batch-size", type=int, default=16)
@@ -44,58 +42,70 @@ def main() -> None:
     args = parse_args()
     model = torch.load(resolve(args.model), weights_only=False).to(DEVICE).eval()
     assert isinstance(model, LLMTranslatorModel)
+    if (
+        not hasattr(model, "encoder_blocks")
+        or hasattr(model, "direction_embedding")
+        or not hasattr(model, "human_stop_head")
+    ):
+        raise RuntimeError("checkpoint 与当前结构不兼容，请重新训练")
 
+    mapper = model.vocab_map
     data_dir = resolve(args.data_dir)
-    with (data_dir / "character_mapper.pkl").open("rb") as f:
-        mapper: CharacterMapper = pickle.load(f)
-    data = torch.load(data_dir / f"{args.split}_data.pt")
+    data = torch.load(data_dir / f"{args.split}_data.pt", weights_only=False)
 
-    block_size = args.block_size or model.max_data_len
-    data = [entry for entry in data if entry.size(0) >= block_size + 1]
+    block_size = min(args.block_size or model.max_data_len, model.max_data_len)
+    data = [entry for entry in data if entry.size(0) >= block_size]
     if not data:
-        raise ValueError(f"{args.split} 数据中没有长度达到 {block_size + 1} 的条目")
+        raise ValueError(f"{args.split} 数据中没有长度达到 {block_size} 的条目")
 
-    x, _ = get_batch(
+    x, _ = get_autoencode_batch(
         data=data,
         block_size=block_size,
         batch_size=args.batch_size,
-        target_len=1,
-        target_offset=block_size,
+        pad_value=model.pad_id,
     )
 
     with torch.no_grad():
-        latent = model.translator(model.encoder(x))
-        norm = F.normalize(latent, dim=-1)
-        similarity = norm @ norm.transpose(-1, -2)
-        positions = latent.shape[1]
-        mask = ~torch.eye(positions, dtype=torch.bool)
-        off_diagonal = similarity[:, mask].mean()
-        adjacent = similarity.diagonal(offset=1, dim1=-2, dim2=-1).mean()
-
-        flat = latent.reshape(-1, latent.shape[-1])
-        centered = flat - flat.mean(dim=0)
-        covariance = centered.t() @ centered / (centered.shape[0] - 1)
+        z, stop_prob, valid_hard = model.encode_efficient(x)
+        valid_z = z[valid_hard]
+        if valid_z.shape[0] < 2:
+            raise ValueError("有效高效向量不足，无法统计")
+        lengths = valid_hard.sum(dim=1).to(torch.float32)
+        std = valid_z.std(dim=0)
+        centered = valid_z - valid_z.mean(dim=0, keepdim=True)
+        covariance = centered.t() @ centered / (valid_z.shape[0] - 1)
         eigenvalues = torch.linalg.eigvalsh(covariance).clamp_min(0)
         effective_dim = (eigenvalues.sum() ** 2) / (eigenvalues**2).sum().clamp_min(
             1e-12
         )
-        std = flat.std(dim=0)
+        off_diagonal = (
+            covariance - torch.diag_embed(covariance.diagonal())
+        ).pow(2).mean()
+        valid_ratio = valid_hard.to(torch.float32).mean(dim=0)
 
     print(
         f"数据: {args.split}, 条目 {len(data)}, 上下文长度 {block_size}, "
         f"batch {args.batch_size}"
     )
     print(
-        f"词表: {len(mapper.chars)}, 高效语言维度: {model.latent_dim}, "
-        f"位置数: {positions}"
+        f"词表: {len(mapper.chars)}, 向量维度: {model.n_embd}, "
+        f"最大高效长度: {model.max_latent_len}"
     )
-    print(f"非相邻相似度: {float(off_diagonal):.4f}")
-    print(f"相邻相似度: {float(adjacent):.4f}")
-    print(f"相邻与非相邻差值: {float(adjacent - off_diagonal):.4f}")
-    print(f"有效维度: {float(effective_dim):.2f} / {model.latent_dim}")
+    print(
+        f"有效长度: 均值 {float(lengths.mean()):.2f}, "
+        f"最小 {float(lengths.min()):.0f}, 最大 {float(lengths.max()):.0f}"
+    )
+    print(f"停止概率均值: {float(stop_prob.mean()):.4f}")
+    print(f"协方差非对角平方均值: {float(off_diagonal):.4f}")
+    print(f"有效维度: {float(effective_dim):.2f} / {model.n_embd}")
     print(
         f"各维标准差 均值 {float(std.mean()):.4f} "
         f"最小 {float(std.min()):.4f} 最大 {float(std.max()):.4f}"
+    )
+    preview = min(model.max_latent_len, 32)
+    print(
+        f"前 {preview} 个位置的有效比例: "
+        + " ".join(f"{float(v):.3f}" for v in valid_ratio[:preview])
     )
 
 

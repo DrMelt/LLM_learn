@@ -50,3 +50,20 @@ def get_batch(
             y[i] = padded[target_offset : target_offset + target_len]
 
     return x.to(DEVICE), y.to(DEVICE)
+
+
+def get_autoencode_batch(
+    data: list[torch.Tensor],
+    block_size: int,
+    batch_size: int,
+    pad_value: int = 0,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """自编码采样：源与目标使用同一文本片段。"""
+    return get_batch(
+        data=data,
+        block_size=block_size,
+        batch_size=batch_size,
+        target_len=block_size,
+        target_offset=0,
+        pad_value=pad_value,
+    )

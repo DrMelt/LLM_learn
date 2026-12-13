@@ -5,254 +5,142 @@ from torch import nn
 from torch.nn import functional as F
 
 from shared import module
-from shared.data import CharacterMapper, get_batch
+from shared.data import CharacterMapper, get_autoencode_batch
 from shared.model_base import LLM_ModelBase
 
 
-class CharLanguageEncoder(nn.Module):
-    """把字符索引序列编码为人类语言的源表示。"""
+class EfficientVectorRegularizer(nn.Module):
+    """对有效高效向量做方差下限、协方差解耦与范数约束。"""
 
     def __init__(
         self,
-        vocab_size: int,
-        token_embd: int,
-        max_data_len: int,
-        n_layer: int,
-        head_nums: int,
+        variance_weight: float,
+        covariance_weight: float,
+        norm_weight: float,
+        variance_target: float,
     ):
         super().__init__()
-        self.token_embedding = nn.Embedding(vocab_size, token_embd)
-        self.position_embedding = nn.Embedding(max_data_len, token_embd)
-        self.layers = nn.Sequential(
-            *[
-                module.Block_Self(
-                    n_embd=token_embd,
-                    n_head=head_nums,
-                    head_size=token_embd // head_nums,
-                )
-                for _ in range(n_layer)
-            ]
-        )
-
-    def forward(self, idx: torch.Tensor) -> torch.Tensor:
-        _B, T = idx.shape
-        positions = torch.arange(T, device=idx.device)
-        x = self.token_embedding(idx) + self.position_embedding(positions)
-        return self.layers(x)
-
-
-class LanguageTranslator(nn.Module):
-    """以目标语言位置为查询，通过交叉注意力从源表示翻译出高效语言序列。"""
-
-    def __init__(
-        self,
-        src_dim: int,
-        latent_nums: int,
-        latent_dim: int,
-        n_layer: int,
-        head_nums: int,
-    ):
-        super().__init__()
-        self.latent_nums = latent_nums
-        self.register_buffer("latent_arange", torch.arange(latent_nums))
-        self.latent_position_embedding = nn.Embedding(latent_nums, latent_dim)
-        self.layers = nn.ModuleList(
-            [
-                module.Block_A2B(
-                    a_embd=src_dim,
-                    b_embd=latent_dim,
-                    n_head=head_nums,
-                    head_size=latent_dim // head_nums,
-                )
-                for _ in range(n_layer)
-            ]
-        )
-
-    def forward(self, src: torch.Tensor) -> torch.Tensor:
-        B = src.shape[0]
-        latent = (
-            self.latent_position_embedding(self.get_buffer("latent_arange"))
-            .unsqueeze(0)
-            .expand(B, -1, -1)
-        )
-        for layer in self.layers:
-            latent = layer(src, latent)
-        return latent
-
-
-class EfficientLanguageBlocks(nn.Module):
-    """在高效语言序列上堆叠标准 transformer 块。"""
-
-    def __init__(
-        self,
-        latent_dim: int,
-        latent_nums: int,
-        n_layer: int,
-        head_nums: int,
-    ):
-        super().__init__()
-        self.layers = nn.Sequential(
-            *[
-                module.Block(
-                    n_embd=latent_dim,
-                    n_head=head_nums,
-                    block_size=latent_nums,
-                )
-                for _ in range(n_layer)
-            ]
-        )
-
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        return self.layers(x)
-
-
-class LatentNextStepPredictor(nn.Module):
-    """把主干输出投影到翻译器向量空间，用于预测下一个高效语言向量。"""
-
-    def __init__(self, latent_dim: int):
-        super().__init__()
-        self.proj = nn.Linear(latent_dim, latent_dim, bias=False)
-
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        return self.proj(x)
-
-
-class LatentRegularizer(nn.Module):
-    """约束高效语言预测的不变性、各维方差、维度去相关与位置区分。"""
-
-    def __init__(
-        self,
-        inv_weight: float,
-        var_weight: float,
-        cov_weight: float,
-        contrast_weight: float,
-        var_target: float,
-        temperature: float,
-    ):
-        super().__init__()
-        self.inv_weight = inv_weight
-        self.var_weight = var_weight
-        self.cov_weight = cov_weight
-        self.contrast_weight = contrast_weight
-        self.var_target = var_target
-        self.temperature = temperature
-
-    def _variance_loss(self, x: torch.Tensor) -> torch.Tensor:
-        std = torch.sqrt(x.var(dim=(0, 1)) + 1e-4)
-        return F.relu(self.var_target - std).mean()
-
-    @staticmethod
-    def _covariance_loss(x: torch.Tensor) -> torch.Tensor:
-        flat = x.reshape(-1, x.shape[-1])
-        flat = flat - flat.mean(dim=0)
-        cov = flat.t() @ flat / max(flat.shape[0] - 1, 1)
-        off_diag = cov - torch.diag_embed(cov.diagonal())
-        return (off_diag**2).sum() / x.shape[-1]
-
-    def _contrastive_loss(
-        self, pred: torch.Tensor, latent: torch.Tensor
-    ) -> torch.Tensor:
-        pred_norm = F.normalize(pred, dim=-1)
-        latent_norm = F.normalize(latent, dim=-1)
-        logits = pred_norm @ latent_norm.transpose(-1, -2) / self.temperature
-        B, steps, _ = logits.shape
-        targets = torch.arange(1, steps + 1, device=pred.device)
-        return F.cross_entropy(logits.reshape(B * steps, -1), targets.repeat(B))
+        self.variance_weight = variance_weight
+        self.covariance_weight = covariance_weight
+        self.norm_weight = norm_weight
+        self.variance_target = variance_target
 
     def forward(
-        self, pred: torch.Tensor, target: torch.Tensor, latent: torch.Tensor
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-        inv = (1 - F.cosine_similarity(pred, target.detach(), dim=-1)).mean()
-        var = 0.5 * (self._variance_loss(pred) + self._variance_loss(latent))
-        cov = 0.5 * (self._covariance_loss(pred) + self._covariance_loss(latent))
-        contrast = self._contrastive_loss(pred, latent)
+        self, z: torch.Tensor, valid_mask: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        valid_z = z[valid_mask]
+        if valid_z.shape[0] < 2:
+            zero = z.new_zeros(())
+            return zero, zero, zero, zero
+
+        std = torch.sqrt(valid_z.var(dim=0, unbiased=False) + 1e-4)
+        variance = F.relu(self.variance_target - std).mean()
+
+        centered = valid_z - valid_z.mean(dim=0, keepdim=True)
+        covariance = centered.t() @ centered / (valid_z.shape[0] - 1)
+        off_diagonal = covariance - torch.diag_embed(covariance.diagonal())
+        covariance_loss = off_diagonal.pow(2).sum() / z.shape[-1]
+
+        norm = valid_z.norm(dim=-1).mean()
+
         total = (
-            self.inv_weight * inv
-            + self.var_weight * var
-            + self.cov_weight * cov
-            + self.contrast_weight * contrast
+            self.variance_weight * variance
+            + self.covariance_weight * covariance_loss
+            + self.norm_weight * norm
         )
-        return total, inv, var, cov, contrast
+        return total, variance, covariance_loss, norm
 
 
 class LLMTranslatorModel(LLM_ModelBase):
-    """翻译架构语言模型：源编码、翻译成高效语言、高效语言推理、链式解码预测后续字符。"""
+    """共享主干的连续向量自编码器。
+
+    方向由输入模态、查询模态、位置表和固定输出头表达；高效头服务第一阶段，
+    自然语言头服务第二阶段。
+    """
 
     def __init__(
         self,
         vocab_map: CharacterMapper,
-        token_embd: int,
-        latent_dim: int,
+        n_embd: int,
         head_nums: int,
         n_layer_encode: int,
-        n_layer_translate: int,
-        n_layer_language: int,
-        latent_nums: int,
-        forecast_steps: int,
+        n_layer_decode: int,
+        max_latent_len: int,
         max_data_len: int,
-        latent_loss_weight: float = 0.1,
+        stop_threshold: float = 0.5,
+        stop_warmup_iters: int = 2000,
+        stop_cost: float = 0.5,
+        stop_mask_temperature: float = 4.0,
         latent_variance_weight: float = 0.1,
         latent_covariance_weight: float = 0.01,
-        latent_contrast_weight: float = 0.1,
+        latent_norm_weight: float = 0.0,
         variance_target: float = 0.2,
-        contrast_temperature: float = 0.1,
+        human_stop_weight: float = 0.1,
     ):
         super().__init__(
             vocab_map=vocab_map,
-            out_nums=forecast_steps,
+            out_nums=max_data_len,  # 自编码目标长度上限，兼容基类接口
         )
-        self.token_embd: int = token_embd
-        self.latent_dim: int = latent_dim
-        self.latent_nums: int = latent_nums
+        if n_embd % head_nums != 0:
+            raise ValueError("n_embd 必须能被 head_nums 整除")
+        if max_latent_len < 1 or max_data_len < 1:
+            raise ValueError("max_latent_len 与 max_data_len 必须大于 0")
+
+        self.n_embd: int = n_embd
+        self.max_latent_len: int = max_latent_len
         self.max_data_len: int = max_data_len
-        self.latent_loss_weight: float = latent_loss_weight
-        self.latent_variance_weight: float = latent_variance_weight
-        self.latent_covariance_weight: float = latent_covariance_weight
-        self.latent_contrast_weight: float = latent_contrast_weight
-        self.variance_target: float = variance_target
-        self.contrast_temperature: float = contrast_temperature
+        self.stop_threshold: float = stop_threshold
+        self.stop_warmup_iters: int = stop_warmup_iters
+        self.stop_cost: float = stop_cost
+        self.stop_mask_temperature: float = stop_mask_temperature
+        self.human_stop_weight: float = human_stop_weight
+        self.pad_id: int = vocab_map.stoi[vocab_map.pad_token]
         self.last_reg_metrics: dict[str, float] = {}
 
-        self.encoder: CharLanguageEncoder = CharLanguageEncoder(
-            vocab_size=vocab_map.max_vocab_size,
-            token_embd=token_embd,
-            max_data_len=max_data_len,
-            n_layer=n_layer_encode,
-            head_nums=head_nums,
+        self.human_embedding: nn.Embedding = nn.Embedding(
+            vocab_map.max_vocab_size, n_embd
         )
-        self.translator: LanguageTranslator = LanguageTranslator(
-            src_dim=token_embd,
-            latent_nums=latent_nums,
-            latent_dim=latent_dim,
-            n_layer=n_layer_translate,
-            head_nums=head_nums,
+        self.human_source_position: nn.Embedding = nn.Embedding(max_data_len, n_embd)
+        self.human_target_position: nn.Embedding = nn.Embedding(max_data_len, n_embd)
+        self.efficient_position: nn.Embedding = nn.Embedding(max_latent_len, n_embd)
+        self.efficient_norm: nn.LayerNorm = nn.LayerNorm(n_embd)
+        self.latent_proj: nn.Linear = nn.Linear(n_embd, n_embd, bias=False)
+        self.latent_norm: nn.LayerNorm = nn.LayerNorm(n_embd)
+        self.stop_head: nn.Linear = nn.Linear(n_embd, 1)
+        self.human_stop_head: nn.Linear = nn.Linear(n_embd, 1)
+        self.human_unembed: nn.Linear = nn.Linear(
+            n_embd, vocab_map.max_vocab_size, bias=False
         )
-        self.language_blocks: EfficientLanguageBlocks = EfficientLanguageBlocks(
-            latent_dim=latent_dim,
-            latent_nums=latent_nums,
-            n_layer=n_layer_language,
-            head_nums=head_nums,
+        self.start_embedding: nn.Parameter = nn.Parameter(torch.empty(n_embd))
+
+        self.encoder_blocks: nn.ModuleList = nn.ModuleList(
+            [
+                module.Block_Self(
+                    n_embd=n_embd,
+                    n_head=head_nums,
+                    head_size=n_embd // head_nums,
+                )
+                for _ in range(n_layer_encode)
+            ]
         )
-        self.latent_predictor: LatentNextStepPredictor = LatentNextStepPredictor(
-            latent_dim=latent_dim
+        self.decoder_blocks: nn.ModuleList = nn.ModuleList(
+            [
+                module.Block_Decoder(n_embd=n_embd, n_head=head_nums)
+                for _ in range(n_layer_decode)
+            ]
         )
-        self.latent_regularizer: LatentRegularizer = LatentRegularizer(
-            inv_weight=latent_loss_weight,
-            var_weight=latent_variance_weight,
-            cov_weight=latent_covariance_weight,
-            contrast_weight=latent_contrast_weight,
-            var_target=variance_target,
-            temperature=contrast_temperature,
-        )
-        self.vec_to_word: module.Vec2Word_ChainRule = module.Vec2Word_ChainRule(
-            infer_embd_dim=latent_dim,
-            token_dim=token_embd,
-            vocab_size=vocab_map.max_vocab_size,
-            forecast_steps=forecast_steps,
-            prefix_head_nums=head_nums,
+        self.regularizer: EfficientVectorRegularizer = EfficientVectorRegularizer(
+            variance_weight=latent_variance_weight,
+            covariance_weight=latent_covariance_weight,
+            norm_weight=latent_norm_weight,
+            variance_target=variance_target,
         )
 
         self.apply(self._init_weights)
+        nn.init.normal_(self.start_embedding, mean=0.0, std=0.02)
+        self.human_unembed.weight = self.human_embedding.weight
+        nn.init.constant_(self.stop_head.bias, -2.0)
+        nn.init.constant_(self.human_stop_head.bias, -2.0)
 
     def _init_weights(self, module: nn.Module) -> None:
         if isinstance(module, nn.Linear):
@@ -267,59 +155,371 @@ class LLMTranslatorModel(LLM_ModelBase):
             if module.bias is not None:
                 torch.nn.init.zeros_(module.bias)
 
+    @staticmethod
+    def _mask_bias(valid: torch.Tensor, neg: float = -1e4) -> torch.Tensor:
+        """把有效位置掩码转成 SDPA 的加性偏置。"""
+        return (1.0 - valid.to(torch.float32)).unsqueeze(1).unsqueeze(1) * neg
+
+    def _stop_active(self) -> bool:
+        return self.iter_n >= self.stop_warmup_iters
+
+    def _stop_masks(
+        self, stop_logits: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """返回硬有效 mask、软有效权重与停止概率。第一个位置始终有效。"""
+        stop_prob = torch.sigmoid(stop_logits)
+        first = torch.zeros_like(stop_prob[:, :1])
+        stop_prob = torch.cat([first, stop_prob[:, 1:]], dim=1)
+
+        if not self._stop_active():
+            valid_hard = torch.ones_like(stop_prob, dtype=torch.bool)
+            soft = torch.ones_like(stop_prob)
+            return valid_hard, soft, stop_prob
+
+        stop_flag = stop_prob >= self.stop_threshold
+        valid_hard = torch.cumprod((~stop_flag).to(torch.float32), dim=1).to(
+            torch.bool
+        )
+        soft = torch.cumprod(1.0 - stop_prob, dim=1)
+        return valid_hard, soft, stop_prob
+
+    def _run_encoder(
+        self, x: torch.Tensor, attn_mask: torch.Tensor | None
+    ) -> torch.Tensor:
+        for block in self.encoder_blocks:
+            x = block(x, attn_mask=attn_mask)
+        return x
+
+    def _run_decoder(
+        self,
+        memory: torch.Tensor,
+        queries: torch.Tensor,
+        self_attn_mask: torch.Tensor | None,
+        cross_attn_mask: torch.Tensor | None,
+    ) -> torch.Tensor:
+        for block in self.decoder_blocks:
+            queries = block(
+                memory,
+                queries,
+                self_attn_mask=self_attn_mask,
+                cross_attn_mask=cross_attn_mask,
+            )
+        return queries
+
+    def _efficient_source(
+        self, idx: torch.Tensor
+    ) -> tuple[
+        torch.Tensor,
+        torch.Tensor,
+        torch.Tensor,
+        torch.Tensor,
+        torch.Tensor,
+        torch.Tensor,
+    ]:
+        """第一段生成高效向量，第二段源编码后返回记忆与停止掩码。"""
+        B, T = idx.shape
+        if T > self.max_data_len:
+            raise ValueError("输入长度超过 max_data_len")
+        source_valid = idx != self.pad_id
+        source_bias = self._mask_bias(source_valid)
+        positions = torch.arange(T, device=idx.device)
+        human_emb = (
+            self.human_embedding(idx)
+            + self.human_source_position(positions).unsqueeze(0)
+        )
+        memory_x = self._run_encoder(human_emb, source_bias)
+
+        latent_positions = torch.arange(self.max_latent_len, device=idx.device)
+        latent_queries = self.efficient_position(latent_positions).unsqueeze(0).expand(
+            B, -1, -1
+        )
+        latent_hidden = self._run_decoder(
+            memory_x, latent_queries, None, source_bias
+        )
+        z = self.latent_norm(self.latent_proj(latent_hidden))
+        stop_logits = self.stop_head(z).squeeze(-1)
+        valid_hard, soft, stop_prob = self._stop_masks(stop_logits)
+
+        if self.training and torch.is_grad_enabled():
+            stop_bias = (
+                torch.log(soft.clamp_min(1e-6)) * self.stop_mask_temperature
+            ).unsqueeze(1).unsqueeze(1)
+        else:
+            stop_bias = self._mask_bias(valid_hard.to(torch.float32))
+
+        efficient_emb = (
+            self.efficient_norm(z)
+            + self.efficient_position(latent_positions).unsqueeze(0).expand(B, -1, -1)
+        )
+        memory_z = self._run_encoder(efficient_emb, stop_bias)
+        return memory_z, stop_bias, valid_hard, soft, stop_prob, z
+
+    def _human_queries(self, prefix_tokens: torch.Tensor) -> torch.Tensor:
+        B = prefix_tokens.shape[0]
+        T = prefix_tokens.shape[1] + 1
+        positions = torch.arange(T, device=prefix_tokens.device)
+        start_position = self.human_target_position(
+            torch.zeros(B, dtype=torch.long, device=prefix_tokens.device)
+        )
+        start = (
+            self.start_embedding.unsqueeze(0).expand(B, -1) + start_position
+        ).unsqueeze(1)
+        if prefix_tokens.shape[1] == 0:
+            return start
+
+        previous = (
+            self.human_embedding(prefix_tokens)
+            + self.human_target_position(positions[1:]).unsqueeze(0)
+        )
+        return torch.cat([start, previous], dim=1)
+
+    def _human_hidden(
+        self,
+        memory_z: torch.Tensor,
+        stop_bias: torch.Tensor,
+        prefix_tokens: torch.Tensor,
+    ) -> torch.Tensor:
+        B = prefix_tokens.shape[0]
+        queries = self._human_queries(prefix_tokens)
+        prefix_valid = prefix_tokens != self.pad_id
+        first_valid = torch.ones(
+            (B, 1), dtype=torch.bool, device=prefix_tokens.device
+        )
+        query_valid = torch.cat([first_valid, prefix_valid], dim=1)
+        self_bias = self._mask_bias(query_valid)
+        return self._run_decoder(memory_z, queries, self_bias, stop_bias)
+
+    def _human_outputs(
+        self,
+        memory_z: torch.Tensor,
+        stop_bias: torch.Tensor,
+        prefix_tokens: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        hidden = self._human_hidden(memory_z, stop_bias, prefix_tokens)
+        logits = self.human_unembed(hidden)
+        stop_logits = self.human_stop_head(hidden).squeeze(-1)
+        return logits, stop_logits
+
+    def _human_logits(
+        self,
+        memory_z: torch.Tensor,
+        stop_bias: torch.Tensor,
+        prefix_tokens: torch.Tensor,
+    ) -> torch.Tensor:
+        logits, _ = self._human_outputs(memory_z, stop_bias, prefix_tokens)
+        return logits
+
     def _target_offset_func(self, block_size: int) -> int:
-        """目标片段从上下文之后开始。"""
-        return block_size
+        """自编码目标与输入同起点。"""
+        return 0
 
     def forward(
         self, idx: torch.Tensor, targets: torch.Tensor | None = None
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
-        B, _ = idx.shape
+        memory_z, stop_bias, valid_hard, soft, stop_prob, z = (
+            self._efficient_source(idx)
+        )
+        target_ids = idx if targets is None else targets
+        logits, human_stop_logits = self._human_outputs(
+            memory_z, stop_bias, target_ids[:, :-1]
+        )
 
-        src = self.encoder(idx)  # (B, T, token_embd)
-        latent = self.translator(src)  # (B, latent_nums, latent_dim)
-        latent_out = self.language_blocks(latent)  # (B, latent_nums, latent_dim)
-        # 训练时以真值 y_<k 为前缀（teacher forcing）；推理时前缀为空
-        prefix = targets[:, :-1] if targets is not None else None
-        logits = self.vec_to_word(
-            latent_out, prefix
-        )  # (B, out_nums, vocab_size)
-
-        loss: torch.Tensor | None
         if targets is None:
-            loss = None
+            return logits, None
+
+        loss = F.cross_entropy(
+            logits.reshape(-1, logits.shape[-1]),
+            targets.reshape(-1),
+            ignore_index=self.pad_id,
+        )
+        human_valid = targets != self.pad_id
+        valid_counts = human_valid.sum(dim=1)
+        last_idx = (valid_counts - 1).clamp_min(0)
+        stop_target = torch.zeros_like(human_stop_logits)
+        stop_target.scatter_(1, last_idx.unsqueeze(1), 1.0)
+        human_stop_all = F.binary_cross_entropy_with_logits(
+            human_stop_logits, stop_target, reduction="none"
+        )
+        human_stop_loss = (
+            human_stop_all * human_valid.to(torch.float32)
+        ).sum() / human_valid.sum().clamp_min(1)
+
+        if self._stop_active():
+            expected_len = soft.sum(dim=1).mean()
+            length_loss = self.stop_cost * expected_len / self.max_latent_len
         else:
-            logits = logits.view(B * self.out_nums, -1)  #  (B * out_nums, vocab_size)
-            targets = targets.view(-1)  # (B * out_nums,)
-            # 各 forecast step 等权的链式 NLL：对全部 (B * out_nums) 个位置取平均
-            loss = F.cross_entropy(logits, targets)
+            expected_len = z.new_tensor(float(self.max_latent_len))
+            length_loss = z.new_zeros(())
 
-            pred = self.latent_predictor(latent_out[:, :-1])
-            reg_loss, inv, var, cov, contrast = self.latent_regularizer(
-                pred, latent[:, 1:], latent
+        reg_total, variance, covariance, norm = self.regularizer(z, valid_hard)
+        total = (
+            loss
+            + length_loss
+            + reg_total
+            + self.human_stop_weight * human_stop_loss
+        )
+        valid_len = valid_hard.sum(dim=1).to(torch.float32).mean()
+        self.last_reg_metrics = {
+            "ce": float(loss.detach()),
+            "length": float(length_loss.detach()),
+            "human_stop": float(human_stop_loss.detach()),
+            "valid_len": float(valid_len.detach()),
+            "expected_len": float(expected_len.detach()),
+            "stop": float(stop_prob.detach().mean()),
+            "var": float(variance.detach()),
+            "cov": float(covariance.detach()),
+            "norm": float(norm.detach()),
+            "total": float(total.detach()),
+        }
+        return logits, total
+
+    @torch.no_grad()
+    def encode_efficient(
+        self, idx: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """返回高效向量、停止概率与有效位置 mask，供评估使用。"""
+        _, _, valid_hard, _, stop_prob, z = self._efficient_source(idx)
+        return z, stop_prob, valid_hard
+
+    @torch.no_grad()
+    def decode_efficient(
+        self,
+        z: torch.Tensor,
+        valid_mask: torch.Tensor,
+        max_new_tokens: int | None = None,
+        temperature: float = 0.0,
+        stop_threshold: float = 0.5,
+    ) -> torch.Tensor:
+        """把任意高效向量序列解码为人类文本，遇到人类停止头即结束。"""
+        B, L, _ = z.shape
+        if L > self.max_latent_len:
+            raise ValueError("高效序列长度超过 max_latent_len")
+        stop_bias = self._mask_bias(valid_mask.to(torch.float32))
+        positions = torch.arange(L, device=z.device)
+        efficient_emb = (
+            self.efficient_norm(z)
+            + self.efficient_position(positions).unsqueeze(0).expand(B, -1, -1)
+        )
+        memory_z = self._run_encoder(efficient_emb, stop_bias)
+        steps = (
+            self.max_data_len
+            if max_new_tokens is None
+            else min(max_new_tokens, self.max_data_len)
+        )
+        generated = torch.empty((B, 0), dtype=torch.long, device=z.device)
+        finished = torch.zeros(B, dtype=torch.bool, device=z.device)
+        for _ in range(steps):
+            logits, stop_logits = self._human_outputs(
+                memory_z, stop_bias, generated
             )
-            self.last_reg_metrics = {
-                "inv": float(inv.detach()),
-                "var": float(var.detach()),
-                "cov": float(cov.detach()),
-                "contrast": float(contrast.detach()),
-                "total": float(reg_loss.detach()),
-            }
-            loss = loss + reg_loss
+            next_logits = logits[:, -1, :]
+            if temperature <= 0:
+                next_token = next_logits.argmax(dim=-1, keepdim=True)
+            else:
+                probs = F.softmax(next_logits / temperature, dim=-1)
+                next_token = torch.multinomial(probs, num_samples=1)
+            next_token = torch.where(
+                finished.unsqueeze(1),
+                torch.full_like(next_token, self.pad_id),
+                next_token,
+            )
+            generated = torch.cat([generated, next_token], dim=1)
+            finished = finished | (stop_logits[:, -1] >= stop_threshold)
+            if bool(finished.all()):
+                break
+        return generated
 
-        return logits, loss
+    @torch.no_grad()
+    def human_stop_metrics(
+        self, idx: torch.Tensor, targets: torch.Tensor
+    ) -> tuple[float, float]:
+        """返回人类停止整体准确率与最后有效位置召回率。"""
+        memory_z, stop_bias, _, _, _, _ = self._efficient_source(idx)
+        _, stop_logits = self._human_outputs(
+            memory_z, stop_bias, targets[:, :-1]
+        )
+        valid = targets != self.pad_id
+        lengths = valid.sum(dim=1)
+        last_idx = (lengths - 1).clamp_min(0)
+        target = torch.zeros_like(stop_logits)
+        target.scatter_(1, last_idx.unsqueeze(1), 1.0)
+        predicted = stop_logits >= 0
+        correct = ((predicted == target.bool()) & valid).sum()
+        overall = float(correct) / max(int(valid.sum()), 1)
+        last_pred = predicted.gather(1, last_idx.unsqueeze(1)).squeeze(1)
+        last_recall = float(last_pred.to(torch.float32).mean())
+        return overall, last_recall
+
+    @torch.no_grad()
+    def reconstruct(
+        self,
+        idx: torch.Tensor,
+        max_new_tokens: int | None = None,
+        temperature: float = 0.0,
+    ) -> torch.Tensor:
+        idx = idx[:, -self.max_data_len :]
+        memory_z, stop_bias, _, _, _, _ = self._efficient_source(idx)
+        B, T = idx.shape
+        steps = T if max_new_tokens is None else min(max_new_tokens, T)
+        steps = min(steps, self.max_data_len)
+        generated = torch.empty((B, 0), dtype=torch.long, device=idx.device)
+        for _ in range(steps):
+            logits = self._human_logits(memory_z, stop_bias, generated)
+            next_logits = logits[:, -1, :]
+            if temperature <= 0:
+                next_token = next_logits.argmax(dim=-1, keepdim=True)
+            else:
+                probs = F.softmax(next_logits / temperature, dim=-1)
+                next_token = torch.multinomial(probs, num_samples=1)
+            generated = torch.cat([generated, next_token], dim=1)
+        return generated
 
     def generate(
         self, idx: torch.Tensor, max_new_tokens: int, temperature: float = 1.0
     ) -> torch.Tensor:
-        for _ in range(max_new_tokens):
-            idx_cond = idx[:, -self.max_data_len :]
-            logits, _ = self(idx_cond)
-            logits = logits[:, 0, :]  # 第 0 个 forecast step (B, vocab_size)
-            probs = F.softmax(logits / temperature, dim=-1)  # (B, vocab_size)
-            idx_next = torch.multinomial(probs, num_samples=1)  # (B, 1)
-            idx = torch.cat((idx, idx_next), dim=1)  # (B, T+1)
-        return idx
+        """兼容基类入口，返回自编码重建序列。"""
+        return self.reconstruct(
+            idx,
+            max_new_tokens=max_new_tokens,
+            temperature=temperature,
+        )
+
+    @torch.no_grad()
+    def estimate_loss(
+        self,
+        block_size_range: tuple[int, int],
+        batch_size: int,
+        eval_iters: int,
+        train_data: list[torch.Tensor],
+        val_data: list[torch.Tensor],
+    ) -> dict[str, torch.Tensor]:
+        out: dict[str, torch.Tensor] = {}
+        self.eval()
+        block_size_samples: list[int] = [
+            int(v)
+            for v in torch.linspace(
+                block_size_range[0],
+                block_size_range[1],
+                steps=eval_iters,
+                dtype=torch.int32,
+            ).tolist()
+        ]
+        data = {"train": train_data, "val": val_data}
+        for split in ["train", "val"]:
+            losses = torch.zeros(eval_iters)
+            for k in range(eval_iters):
+                X, Y = get_autoencode_batch(
+                    data=data[split],
+                    block_size=block_size_samples[k],
+                    batch_size=batch_size,
+                    pad_value=self.pad_id,
+                )
+                _, loss = self(X, Y)
+                assert loss is not None
+                losses[k] = loss.item()
+            out[split] = losses.mean()
+        self.train()
+        return out
 
     def train_step(
         self,
@@ -330,20 +530,20 @@ class LLMTranslatorModel(LLM_ModelBase):
         scheduler: torch.optim.lr_scheduler.LRScheduler,
         accum_steps: int = 1,
     ) -> None:
-        """随机采样上下文长度，累积 ``accum_steps`` 个 micro-batch 后执行一次参数更新。"""
+        """随机采样自编码片段，累积 ``accum_steps`` 个 micro-batch 后更新参数。"""
         optimizer.zero_grad(set_to_none=True)
         for _ in range(accum_steps):
-            data_sample_len = random.randint(1, max_data_len)
-            xb, yb = get_batch(
+            data_sample_len = random.randint(
+                1, min(max_data_len, self.max_data_len)
+            )
+            xb, yb = get_autoencode_batch(
                 data=data,
                 block_size=data_sample_len,
                 batch_size=batch_size,
-                target_len=self.out_nums,
-                target_offset=data_sample_len,
+                pad_value=self.pad_id,
             )
             _, loss = self(xb, yb)
             assert loss is not None
-            loss = loss * (data_sample_len / (data_sample_len + 8.0))
             (loss / accum_steps).backward()
         torch.nn.utils.clip_grad_norm_(self.parameters(), max_norm=2.0)
         optimizer.step()

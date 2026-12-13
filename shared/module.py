@@ -162,13 +162,21 @@ class Head(nn.Module):
 
         # self.dropout = nn.Dropout(dropout)
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
+    def forward(
+        self,
+        x: torch.Tensor,
+        attn_mask: torch.Tensor | None = None,
+        is_causal: bool = True,
+    ) -> torch.Tensor:
         # 输入 (B, T, C)，输出 (B, T, head_size)
-        q = self.query(x)  # (B, T, hs)
-        k = self.key(x)  # (B, T, hs)
-        val = self.value(x)  # (B, T, hs)
+        q = self.query(x).unsqueeze(1)  # (B, 1, T, hs)
+        k = self.key(x).unsqueeze(1)  # (B, 1, T, hs)
+        val = self.value(x).unsqueeze(1)  # (B, 1, T, hs)
         # is_causal=True 等价于原来的严格上三角 -inf 掩码
-        return F.scaled_dot_product_attention(q, k, val, is_causal=True)
+        out = F.scaled_dot_product_attention(
+            q, k, val, attn_mask=attn_mask, is_causal=is_causal
+        )
+        return out.squeeze(1)
 
 
 class Head_CompleteInformation(nn.Module):
@@ -181,12 +189,15 @@ class Head_CompleteInformation(nn.Module):
         self.query = nn.Linear(n_embd, head_size, bias=False)
         self.value = nn.Linear(n_embd, head_size, bias=False)
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        q = self.query(x)  # (B, T, hs)
-        k = self.key(x)  # (B, T, hs)
-        val = self.value(x)  # (B, T, hs)
-        # 全序列可见，无需掩码；缩放由 SDPA 按 head_size**-0.5 处理
-        return F.scaled_dot_product_attention(q, k, val)
+    def forward(
+        self, x: torch.Tensor, attn_mask: torch.Tensor | None = None
+    ) -> torch.Tensor:
+        q = self.query(x).unsqueeze(1)  # (B, 1, T, hs)
+        k = self.key(x).unsqueeze(1)  # (B, 1, T, hs)
+        val = self.value(x).unsqueeze(1)  # (B, 1, T, hs)
+        # 缩放由 SDPA 按 head_size**-0.5 处理
+        out = F.scaled_dot_product_attention(q, k, val, attn_mask=attn_mask)
+        return out.squeeze(1)
 
 
 class Head_A2B(nn.Module):
@@ -199,12 +210,18 @@ class Head_A2B(nn.Module):
         self.query = nn.Linear(b_n_embd, head_size, bias=False)
         self.value = nn.Linear(a_n_embd, head_size, bias=False)
 
-    def forward(self, a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
-        q = self.query(b)  # (B, b_size, hs)
-        k = self.key(a)  # (B, a_size, hs)
-        val = self.value(a)  # (B, a_size, hs)
-        # 跨序列注意力无掩码；缩放由 SDPA 按 head_size**-0.5 处理
-        return F.scaled_dot_product_attention(q, k, val)
+    def forward(
+        self,
+        a: torch.Tensor,
+        b: torch.Tensor,
+        attn_mask: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        q = self.query(b).unsqueeze(1)  # (B, 1, b_size, hs)
+        k = self.key(a).unsqueeze(1)  # (B, 1, a_size, hs)
+        val = self.value(a).unsqueeze(1)  # (B, 1, a_size, hs)
+        # 缩放由 SDPA 按 head_size**-0.5 处理
+        out = F.scaled_dot_product_attention(q, k, val, attn_mask=attn_mask)
+        return out.squeeze(1)
 
 
 class Head_A2B_Lite(nn.Module):
@@ -237,8 +254,19 @@ class MultiHeadAttention(nn.Module):
         )
         self.proj = nn.Linear(head_size * num_heads, n_embd, bias=False)
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        out = torch.cat([head(x) for head in self.heads], dim=-1)
+    def forward(
+        self,
+        x: torch.Tensor,
+        attn_mask: torch.Tensor | None = None,
+        is_causal: bool = True,
+    ) -> torch.Tensor:
+        out = torch.cat(
+            [
+                head(x, attn_mask=attn_mask, is_causal=is_causal)
+                for head in self.heads
+            ],
+            dim=-1,
+        )
         out = self.proj(out)
         return out
 
@@ -253,8 +281,12 @@ class MultiHeadAttention_CompleteInformation(nn.Module):
         )
         self.proj = nn.Linear(head_size * num_heads, n_embd, bias=False)
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        out = torch.cat([head(x) for head in self.heads], dim=-1)
+    def forward(
+        self, x: torch.Tensor, attn_mask: torch.Tensor | None = None
+    ) -> torch.Tensor:
+        out = torch.cat(
+            [head(x, attn_mask=attn_mask) for head in self.heads], dim=-1
+        )
         out = self.proj(out)
         return out
 
@@ -269,8 +301,15 @@ class MultiHeadAttention_A2B(nn.Module):
         )
         self.proj = nn.Linear(head_size * num_heads, b_embd, bias=False)
 
-    def forward(self, a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
-        out = torch.cat([head(a, b) for head in self.heads], dim=-1)
+    def forward(
+        self,
+        a: torch.Tensor,
+        b: torch.Tensor,
+        attn_mask: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        out = torch.cat(
+            [head(a, b, attn_mask=attn_mask) for head in self.heads], dim=-1
+        )
         out = self.proj(out)  # (B, b_size, b_embd)
         return out
 
@@ -318,8 +357,13 @@ class Block(nn.Module):
         )
         self.ffwd = FeedFoward(n_embd=n_embd, active_nums=4 * n_embd)
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        x = x + self.sa(x)
+    def forward(
+        self,
+        x: torch.Tensor,
+        attn_mask: torch.Tensor | None = None,
+        is_causal: bool = True,
+    ) -> torch.Tensor:
+        x = x + self.sa(x, attn_mask=attn_mask, is_causal=is_causal)
         x = x + self.ffwd(x)
         return x
 
@@ -338,10 +382,48 @@ class Block_A2B(nn.Module):
         )
         self.ffwd = FeedFoward(n_embd=b_embd, active_nums=2 * b_embd)
 
-    def forward(self, a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
-        b = b + self.sa(a, b)
+    def forward(
+        self,
+        a: torch.Tensor,
+        b: torch.Tensor,
+        attn_mask: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        b = b + self.sa(a, b, attn_mask=attn_mask)
         b = b + self.ffwd(b)
         return b
+
+
+class Block_Decoder(nn.Module):
+    """共享解码器块：因果自注意力、对源记忆的交叉注意力、前馈网络。"""
+
+    def __init__(self, n_embd: int, n_head: int):
+        super().__init__()
+
+        self.self_sa = MultiHeadAttention(
+            num_heads=n_head,
+            head_size=n_embd // n_head,
+            n_embd=n_embd,
+            block_size=0,
+        )
+        self.cross_sa = MultiHeadAttention_A2B(
+            num_heads=n_head,
+            head_size=n_embd // n_head,
+            a_embd=n_embd,
+            b_embd=n_embd,
+        )
+        self.ffwd = FeedFoward(n_embd=n_embd, active_nums=4 * n_embd)
+
+    def forward(
+        self,
+        memory: torch.Tensor,
+        x: torch.Tensor,
+        self_attn_mask: torch.Tensor | None = None,
+        cross_attn_mask: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        x = x + self.self_sa(x, attn_mask=self_attn_mask, is_causal=True)
+        x = x + self.cross_sa(memory, x, attn_mask=cross_attn_mask)
+        x = x + self.ffwd(x)
+        return x
 
 
 class Block_A2B_Lite(nn.Module):
@@ -375,8 +457,10 @@ class Block_Self(nn.Module):
         )
         self.ffwd = FeedFoward(n_embd=n_embd, active_nums=4 * n_embd)
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        added = x + self.self_sa(x)
+    def forward(
+        self, x: torch.Tensor, attn_mask: torch.Tensor | None = None
+    ) -> torch.Tensor:
+        added = x + self.self_sa(x, attn_mask=attn_mask)
         x = x + self.ffwd(added)
         return x
 
@@ -410,100 +494,6 @@ class Vec2Word(nn.Module):
         )  # (forecast_steps, token_dim)
         query_vec = (
             self.position_embedding_table(positions).unsqueeze(0).expand(B, -1, -1)
-        )  # (B, forecast_steps, token_dim)
-        attended_vec = self.attention_a2b(
-            inference_vec, query_vec
-        )  # (B, forecast_steps, token_dim)
-        logits = self.vec_to_word(attended_vec)  # (B, forecast_steps, vocab_size)
-        return logits
-
-
-class Vec2Word_ChainRule(nn.Module):
-    """把 inference_vec 解码为各 forecast step 的字符分布，step k 以 ``y_<k`` 为条件。
-
-    step k 的 query 由 forecast 位置嵌入与前缀状态相加得到；前缀状态由
-    ``start_embedding`` 与 ``y_<k`` 的字符嵌入（逐位加位置嵌入）经因果自注意力聚合，
-    因此第 k 位只含 y_0 … y_{k-1}，logits 对应 ``p(y_k | inference_vec, y_<k)``。
-    """
-
-    def __init__(
-        self,
-        infer_embd_dim: int,
-        token_dim: int,
-        vocab_size: int,
-        forecast_steps: int,
-        n_layer_prefix: int = 1,
-        prefix_head_nums: int = 4,
-    ):
-        super().__init__()
-        self.forecast_steps = forecast_steps
-        self.infer_embd_dim = infer_embd_dim
-        # 位置嵌入：既生成 forecast step 的 query，也标记前缀 token 的位置
-        self.position_embedding_table = nn.Embedding(forecast_steps, token_dim)
-        # 前缀字符嵌入，训练时是真值 y_<k
-        self.target_embedding = nn.Embedding(vocab_size, token_dim)
-        # 空前缀的起始向量；nn.Parameter 不在 _init_weights 覆盖范围，需就地初始化
-        self.start_embedding = nn.Parameter(torch.empty(token_dim))
-        nn.init.normal_(self.start_embedding, mean=0.0, std=0.02)
-        # 前缀的因果自注意力，序列长度固定为 forecast_steps
-        self.prefix_blocks = nn.ModuleList(
-            [
-                Block(
-                    n_embd=token_dim,
-                    n_head=prefix_head_nums,
-                    block_size=forecast_steps,
-                )
-                for _ in range(n_layer_prefix)
-            ]
-        )
-        # 用 ``MultiHeadAttention_A2B`` 从 ``inference_vec`` 中抽取 forecast_steps 个输出
-        self.attention_a2b = MultiHeadAttention_A2B(
-            num_heads=4,
-            head_size=infer_embd_dim // 4,
-            a_embd=infer_embd_dim,
-            b_embd=token_dim,
-        )
-        self.vec_to_word = nn.Linear(token_dim, vocab_size, bias=False)
-
-    def _prefix_states(self, prefix_tokens: torch.Tensor) -> torch.Tensor:
-        """prefix_tokens: (B, forecast_steps-1) 的 y_<k，右移一位并前置起始向量。
-
-        逐位加位置嵌入，否则前缀顺序在注意力中会丢失（前序 token 置换不变）。
-        """
-        B = prefix_tokens.shape[0]
-        pos_emb = self.position_embedding_table(
-            torch.arange(self.forecast_steps, device=prefix_tokens.device)
-        )  # (forecast_steps, token_dim)
-        start = (
-            self.start_embedding.unsqueeze(0).expand(B, 1, -1) + pos_emb[0]
-        )  # (B, 1, token_dim)
-        if self.forecast_steps > 1:
-            x = torch.cat(
-                [start, self.target_embedding(prefix_tokens) + pos_emb[1:]], dim=1
-            )  # (B, forecast_steps, token_dim)
-        else:
-            x = start
-        for layer in self.prefix_blocks:
-            x = layer(x)
-        return x  # (B, forecast_steps, token_dim)
-
-    def forward(
-        self, inference_vec: torch.Tensor, prefix_tokens: torch.Tensor | None = None
-    ) -> torch.Tensor:
-        """inference_vec: (B, n, infer_embd_dim)。``prefix_tokens`` 为 None 时按空前缀处理，
-        此时只有第 0 个 forecast step 的结果有意义。"""
-        B = inference_vec.shape[0]
-        if prefix_tokens is None:
-            prefix_tokens = torch.zeros(
-                (B, max(self.forecast_steps - 1, 0)),
-                dtype=torch.long,
-                device=inference_vec.device,
-            )
-        prefix = self._prefix_states(prefix_tokens)  # (B, forecast_steps, token_dim)
-        positions = torch.arange(self.forecast_steps, device=inference_vec.device)
-        query_vec = (
-            self.position_embedding_table(positions).unsqueeze(0).expand(B, -1, -1)
-            + prefix
         )  # (B, forecast_steps, token_dim)
         attended_vec = self.attention_a2b(
             inference_vec, query_vec
