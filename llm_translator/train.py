@@ -51,7 +51,7 @@ def parse_args() -> argparse.Namespace:
         eval_batch_size=8,
         max_data_len=128,
         data_limit=0,
-        save_iters=10000,
+        save_iters=1000,
         warmup_iters=4096,
     )
     quick_defaults = dict(
@@ -114,9 +114,12 @@ def train() -> None:
             max_latent_len=64,
             max_data_len=128,
             stop_threshold=0.5,
-            stop_warmup_iters=2000,
-            stop_cost=0.5,
-            stop_mask_temperature=4.0,
+            length_price_init=0.5,
+            ce_target=2.5,
+            price_lr=0.01,
+            length_price_min=1e-3,
+            length_price_max=2.0,
+            ce_ema_beta=0.9,
             latent_variance_weight=0.1,
             latent_covariance_weight=0.01,
             latent_norm_weight=0.0,
@@ -150,7 +153,7 @@ def train() -> None:
         f"训练配置: batch_size={args.batch_size}, accum_steps={args.accum_steps}, "
         f"max_data_len={args.max_data_len}, max_steps={args.max_steps}, "
         f"eval_interval={args.eval_interval}, data_limit={args.data_limit}, "
-        f"warmup_iters={args.warmup_iters}"
+        f"save_iters={args.save_iters}, warmup_iters={args.warmup_iters}"
     )
 
     train_env.train_loop(

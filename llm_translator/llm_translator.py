@@ -1,3 +1,4 @@
+import math
 import random
 
 import torch
@@ -68,9 +69,12 @@ class LLMTranslatorModel(LLM_ModelBase):
         max_latent_len: int,
         max_data_len: int,
         stop_threshold: float = 0.5,
-        stop_warmup_iters: int = 2000,
-        stop_cost: float = 0.5,
-        stop_mask_temperature: float = 4.0,
+        length_price_init: float = 0.5,
+        ce_target: float = 2.5,
+        price_lr: float = 0.01,
+        length_price_min: float = 1e-3,
+        length_price_max: float = 2.0,
+        ce_ema_beta: float = 0.9,
         latent_variance_weight: float = 0.1,
         latent_covariance_weight: float = 0.01,
         latent_norm_weight: float = 0.0,
@@ -85,15 +89,25 @@ class LLMTranslatorModel(LLM_ModelBase):
             raise ValueError("n_embd 必须能被 head_nums 整除")
         if max_latent_len < 1 or max_data_len < 1:
             raise ValueError("max_latent_len 与 max_data_len 必须大于 0")
+        if not 0.0 < stop_threshold < 1.0:
+            raise ValueError("stop_threshold 必须在 0 与 1 之间")
+        if length_price_min <= 0.0 or length_price_max < length_price_min:
+            raise ValueError("length_price 范围必须为正且 min <= max")
+        if price_lr < 0.0 or ce_ema_beta < 0.0 or ce_ema_beta >= 1.0:
+            raise ValueError("price_lr 不能为负，ce_ema_beta 必须在 [0, 1) 内")
 
         self.n_embd: int = n_embd
         self.max_latent_len: int = max_latent_len
         self.max_data_len: int = max_data_len
         self.stop_threshold: float = stop_threshold
-        self.stop_warmup_iters: int = stop_warmup_iters
-        self.stop_cost: float = stop_cost
-        self.stop_mask_temperature: float = stop_mask_temperature
+        self.length_price: float = length_price_init
+        self.ce_target: float = ce_target
+        self.price_lr: float = price_lr
+        self.length_price_min: float = length_price_min
+        self.length_price_max: float = length_price_max
+        self.ce_ema_beta: float = ce_ema_beta
         self.human_stop_weight: float = human_stop_weight
+        self.ce_ema: float | None = None
         self.pad_id: int = vocab_map.stoi[vocab_map.pad_token]
         self.last_reg_metrics: dict[str, float] = {}
 
@@ -139,8 +153,27 @@ class LLMTranslatorModel(LLM_ModelBase):
         self.apply(self._init_weights)
         nn.init.normal_(self.start_embedding, mean=0.0, std=0.02)
         self.human_unembed.weight = self.human_embedding.weight
-        nn.init.constant_(self.stop_head.bias, -2.0)
+        # 初始时让高效向量前缀接近全长，由 CE 与自适应长度价格共同决定何时收缩
+        nn.init.constant_(self.stop_head.bias, -4.0)
         nn.init.constant_(self.human_stop_head.bias, -2.0)
+
+    def __setstate__(self, state: dict) -> None:
+        """兼容旧 checkpoint：缺失的新长度价格字段用当前默认值补齐。"""
+        super().__setstate__(state)
+        defaults = {
+            "stop_threshold": 0.5,
+            "length_price": 0.5,
+            "ce_target": 2.5,
+            "price_lr": 0.01,
+            "length_price_min": 1e-3,
+            "length_price_max": 2.0,
+            "ce_ema_beta": 0.9,
+            "ce_ema": None,
+            "human_stop_weight": 0.1,
+        }
+        for name, value in defaults.items():
+            if name not in self.__dict__:
+                setattr(self, name, value)
 
     def _init_weights(self, module: nn.Module) -> None:
         if isinstance(module, nn.Linear):
@@ -160,28 +193,41 @@ class LLMTranslatorModel(LLM_ModelBase):
         """把有效位置掩码转成 SDPA 的加性偏置。"""
         return (1.0 - valid.to(torch.float32)).unsqueeze(1).unsqueeze(1) * neg
 
-    def _stop_active(self) -> bool:
-        return self.iter_n >= self.stop_warmup_iters
-
-    def _stop_masks(
+    def _length_gates(
         self, stop_logits: torch.Tensor
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        """返回硬有效 mask、软有效权重与停止概率。第一个位置始终有效。"""
+        """返回前缀保留门、期望保留个数与停止概率。第一个位置始终保留。
+
+        前向的保留门是前缀二值门 ``prod_k 1[stop_prob_k < threshold]``，与评估一致；
+        反向用逐位置独立的 ``keep_prob_t = 1 - stop_prob_t`` 做 straight-through，
+        避免前缀累乘导致 CE 对已关闭位置的梯度消失。期望保留个数仍按前缀软概率
+        ``prod_{k<=t} keep_prob_k`` 求和，作为长度损失的连续代理。
+        """
         stop_prob = torch.sigmoid(stop_logits)
         first = torch.zeros_like(stop_prob[:, :1])
         stop_prob = torch.cat([first, stop_prob[:, 1:]], dim=1)
 
-        if not self._stop_active():
-            valid_hard = torch.ones_like(stop_prob, dtype=torch.bool)
-            soft = torch.ones_like(stop_prob)
-            return valid_hard, soft, stop_prob
+        keep_prob = 1.0 - stop_prob
+        soft_len = torch.cumprod(keep_prob, dim=1).sum(dim=1)
+        keep_hard = (stop_prob < self.stop_threshold).to(keep_prob.dtype)
+        hard = torch.cumprod(keep_hard, dim=1)
+        if self.training and torch.is_grad_enabled():
+            gate = hard - keep_prob.detach() + keep_prob
+        else:
+            gate = hard
+        return gate, soft_len, stop_prob
 
-        stop_flag = stop_prob >= self.stop_threshold
-        valid_hard = torch.cumprod((~stop_flag).to(torch.float32), dim=1).to(
-            torch.bool
+    def _update_length_price(self, ce: float) -> None:
+        """按 EMA 后的重建误差反馈长度价格：CE 高于目标时降价、允许更长。"""
+        if self.ce_ema is None:
+            self.ce_ema = ce
+        else:
+            self.ce_ema = self.ce_ema_beta * self.ce_ema + (1.0 - self.ce_ema_beta) * ce
+        ratio = math.exp(-self.price_lr * (self.ce_ema - self.ce_target))
+        self.length_price = min(
+            self.length_price_max,
+            max(self.length_price_min, self.length_price * ratio),
         )
-        soft = torch.cumprod(1.0 - stop_prob, dim=1)
-        return valid_hard, soft, stop_prob
 
     def _run_encoder(
         self, x: torch.Tensor, attn_mask: torch.Tensor | None
@@ -210,7 +256,7 @@ class LLMTranslatorModel(LLM_ModelBase):
         self, idx: torch.Tensor
     ) -> tuple[
         torch.Tensor,
-        torch.Tensor,
+        torch.Tensor | None,
         torch.Tensor,
         torch.Tensor,
         torch.Tensor,
@@ -223,36 +269,31 @@ class LLMTranslatorModel(LLM_ModelBase):
         source_valid = idx != self.pad_id
         source_bias = self._mask_bias(source_valid)
         positions = torch.arange(T, device=idx.device)
-        human_emb = (
-            self.human_embedding(idx)
-            + self.human_source_position(positions).unsqueeze(0)
-        )
+        human_emb = self.human_embedding(idx) + self.human_source_position(
+            positions
+        ).unsqueeze(0)
         memory_x = self._run_encoder(human_emb, source_bias)
 
         latent_positions = torch.arange(self.max_latent_len, device=idx.device)
-        latent_queries = self.efficient_position(latent_positions).unsqueeze(0).expand(
-            B, -1, -1
+        latent_queries = (
+            self.efficient_position(latent_positions).unsqueeze(0).expand(B, -1, -1)
         )
-        latent_hidden = self._run_decoder(
-            memory_x, latent_queries, None, source_bias
-        )
+        latent_hidden = self._run_decoder(memory_x, latent_queries, None, source_bias)
         z = self.latent_norm(self.latent_proj(latent_hidden))
         stop_logits = self.stop_head(z).squeeze(-1)
-        valid_hard, soft, stop_prob = self._stop_masks(stop_logits)
+        gate, soft_len, stop_prob = self._length_gates(stop_logits)
+        valid_hard = gate > 0.5
 
-        if self.training and torch.is_grad_enabled():
-            stop_bias = (
-                torch.log(soft.clamp_min(1e-6)) * self.stop_mask_temperature
-            ).unsqueeze(1).unsqueeze(1)
-        else:
-            stop_bias = self._mask_bias(valid_hard.to(torch.float32))
-
-        efficient_emb = (
-            self.efficient_norm(z)
-            + self.efficient_position(latent_positions).unsqueeze(0).expand(B, -1, -1)
-        )
-        memory_z = self._run_encoder(efficient_emb, stop_bias)
-        return memory_z, stop_bias, valid_hard, soft, stop_prob, z
+        # 注意力掩码用硬前缀门屏蔽 encoder 内部对无效位置的访问；门控只乘在
+        # encoder 输出上，前向把无效位置记忆清零，反向时 CE 对 gate 的梯度是
+        # <dCE/dmemory_t, raw_memory_t>，即使位置当前被关闭也能重新打开。
+        stop_bias = self._mask_bias(valid_hard.to(torch.float32))
+        efficient_emb = self.efficient_norm(z) + self.efficient_position(
+            latent_positions
+        ).unsqueeze(0).expand(B, -1, -1)
+        raw_memory = self._run_encoder(efficient_emb, stop_bias)
+        memory_z = gate.unsqueeze(-1) * raw_memory
+        return memory_z, None, valid_hard, soft_len, stop_prob, z
 
     def _human_queries(self, prefix_tokens: torch.Tensor) -> torch.Tensor:
         B = prefix_tokens.shape[0]
@@ -267,24 +308,21 @@ class LLMTranslatorModel(LLM_ModelBase):
         if prefix_tokens.shape[1] == 0:
             return start
 
-        previous = (
-            self.human_embedding(prefix_tokens)
-            + self.human_target_position(positions[1:]).unsqueeze(0)
-        )
+        previous = self.human_embedding(prefix_tokens) + self.human_target_position(
+            positions[1:]
+        ).unsqueeze(0)
         return torch.cat([start, previous], dim=1)
 
     def _human_hidden(
         self,
         memory_z: torch.Tensor,
-        stop_bias: torch.Tensor,
+        stop_bias: torch.Tensor | None,
         prefix_tokens: torch.Tensor,
     ) -> torch.Tensor:
         B = prefix_tokens.shape[0]
         queries = self._human_queries(prefix_tokens)
         prefix_valid = prefix_tokens != self.pad_id
-        first_valid = torch.ones(
-            (B, 1), dtype=torch.bool, device=prefix_tokens.device
-        )
+        first_valid = torch.ones((B, 1), dtype=torch.bool, device=prefix_tokens.device)
         query_valid = torch.cat([first_valid, prefix_valid], dim=1)
         self_bias = self._mask_bias(query_valid)
         return self._run_decoder(memory_z, queries, self_bias, stop_bias)
@@ -292,7 +330,7 @@ class LLMTranslatorModel(LLM_ModelBase):
     def _human_outputs(
         self,
         memory_z: torch.Tensor,
-        stop_bias: torch.Tensor,
+        stop_bias: torch.Tensor | None,
         prefix_tokens: torch.Tensor,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         hidden = self._human_hidden(memory_z, stop_bias, prefix_tokens)
@@ -303,7 +341,7 @@ class LLMTranslatorModel(LLM_ModelBase):
     def _human_logits(
         self,
         memory_z: torch.Tensor,
-        stop_bias: torch.Tensor,
+        stop_bias: torch.Tensor | None,
         prefix_tokens: torch.Tensor,
     ) -> torch.Tensor:
         logits, _ = self._human_outputs(memory_z, stop_bias, prefix_tokens)
@@ -316,7 +354,7 @@ class LLMTranslatorModel(LLM_ModelBase):
     def forward(
         self, idx: torch.Tensor, targets: torch.Tensor | None = None
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
-        memory_z, stop_bias, valid_hard, soft, stop_prob, z = (
+        memory_z, stop_bias, valid_hard, soft_len, stop_prob, z = (
             self._efficient_source(idx)
         )
         target_ids = idx if targets is None else targets
@@ -344,24 +382,18 @@ class LLMTranslatorModel(LLM_ModelBase):
             human_stop_all * human_valid.to(torch.float32)
         ).sum() / human_valid.sum().clamp_min(1)
 
-        if self._stop_active():
-            expected_len = soft.sum(dim=1).mean()
-            length_loss = self.stop_cost * expected_len / self.max_latent_len
-        else:
-            expected_len = z.new_tensor(float(self.max_latent_len))
-            length_loss = z.new_zeros(())
+        expected_len = soft_len.mean()
+        length_loss = self.length_price * expected_len / self.max_latent_len
 
         reg_total, variance, covariance, norm = self.regularizer(z, valid_hard)
         total = (
-            loss
-            + length_loss
-            + reg_total
-            + self.human_stop_weight * human_stop_loss
+            loss + length_loss + reg_total + self.human_stop_weight * human_stop_loss
         )
         valid_len = valid_hard.sum(dim=1).to(torch.float32).mean()
         self.last_reg_metrics = {
             "ce": float(loss.detach()),
             "length": float(length_loss.detach()),
+            "price": float(self.length_price),
             "human_stop": float(human_stop_loss.detach()),
             "valid_len": float(valid_len.detach()),
             "expected_len": float(expected_len.detach()),
@@ -396,11 +428,11 @@ class LLMTranslatorModel(LLM_ModelBase):
             raise ValueError("高效序列长度超过 max_latent_len")
         stop_bias = self._mask_bias(valid_mask.to(torch.float32))
         positions = torch.arange(L, device=z.device)
-        efficient_emb = (
-            self.efficient_norm(z)
-            + self.efficient_position(positions).unsqueeze(0).expand(B, -1, -1)
-        )
-        memory_z = self._run_encoder(efficient_emb, stop_bias)
+        efficient_emb = self.efficient_norm(z) + self.efficient_position(
+            positions
+        ).unsqueeze(0).expand(B, -1, -1)
+        raw_memory = self._run_encoder(efficient_emb, stop_bias)
+        memory_z = valid_mask.to(z.dtype).unsqueeze(-1) * raw_memory
         steps = (
             self.max_data_len
             if max_new_tokens is None
@@ -409,9 +441,7 @@ class LLMTranslatorModel(LLM_ModelBase):
         generated = torch.empty((B, 0), dtype=torch.long, device=z.device)
         finished = torch.zeros(B, dtype=torch.bool, device=z.device)
         for _ in range(steps):
-            logits, stop_logits = self._human_outputs(
-                memory_z, stop_bias, generated
-            )
+            logits, stop_logits = self._human_outputs(memory_z, None, generated)
             next_logits = logits[:, -1, :]
             if temperature <= 0:
                 next_token = next_logits.argmax(dim=-1, keepdim=True)
@@ -435,9 +465,7 @@ class LLMTranslatorModel(LLM_ModelBase):
     ) -> tuple[float, float]:
         """返回人类停止整体准确率与最后有效位置召回率。"""
         memory_z, stop_bias, _, _, _, _ = self._efficient_source(idx)
-        _, stop_logits = self._human_outputs(
-            memory_z, stop_bias, targets[:, :-1]
-        )
+        _, stop_logits = self._human_outputs(memory_z, stop_bias, targets[:, :-1])
         valid = targets != self.pad_id
         lengths = valid.sum(dim=1)
         last_idx = (lengths - 1).clamp_min(0)
@@ -532,10 +560,9 @@ class LLMTranslatorModel(LLM_ModelBase):
     ) -> None:
         """随机采样自编码片段，累积 ``accum_steps`` 个 micro-batch 后更新参数。"""
         optimizer.zero_grad(set_to_none=True)
+        ce_accum = 0.0
         for _ in range(accum_steps):
-            data_sample_len = random.randint(
-                1, min(max_data_len, self.max_data_len)
-            )
+            data_sample_len = random.randint(1, min(max_data_len, self.max_data_len))
             xb, yb = get_autoencode_batch(
                 data=data,
                 block_size=data_sample_len,
@@ -544,8 +571,10 @@ class LLMTranslatorModel(LLM_ModelBase):
             )
             _, loss = self(xb, yb)
             assert loss is not None
+            ce_accum += self.last_reg_metrics["ce"]
             (loss / accum_steps).backward()
         torch.nn.utils.clip_grad_norm_(self.parameters(), max_norm=2.0)
         optimizer.step()
         scheduler.step()
+        self._update_length_price(ce_accum / accum_steps)
         self.iter_n += 1
