@@ -1,6 +1,7 @@
 absl-py==2.4.0
 beautifulsoup4==4.14.3
 chardet==7.0.1
+datasets==5.2.0
 EbookLib==0.20
 filelock==3.25.0
 fsspec==2026.2.0

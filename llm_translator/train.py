@@ -1,4 +1,8 @@
+import argparse
 import pickle
+from pathlib import Path
+
+import torch
 
 from shared import model_env
 from shared.data import CharacterMapper
@@ -7,16 +11,98 @@ from shared.paths import DATA_BUFFER, PROJECT_ROOT
 from .llm_translator import LLMTranslatorModel
 
 
-def train() -> None:
-    model_dir = PROJECT_ROOT / "llm_translator" / "model"
-    data_dir = DATA_BUFFER / "pretrain_t2t_mini"
-    # hyperparameters
-    load_model = False  # True 时从 model_dir 中 iter 最大的 checkpoint 断点续训；旧结构不兼容
-    # ------------
-    train_env = model_env.TrainEnv()
-    train_env.setup_tensorboard(PROJECT_ROOT / "tf-logs" / "llm_translator")
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description="训练 llm_translator 自编码模型")
+    parser.add_argument(
+        "--quick",
+        action="store_true",
+        help="快速验证模式：小批量、短序列、少量步数且不保存模型",
+    )
+    parser.add_argument("--max-steps", type=int, default=None, help="最多训练步数，0 表示无限训练")
+    parser.add_argument("--batch-size", type=int, default=None, help="单次前向批量")
+    parser.add_argument("--accum-steps", type=int, default=None, help="梯度累积步数")
+    parser.add_argument("--eval-interval", type=int, default=None, help="评估与日志间隔")
+    parser.add_argument("--eval-iters", type=int, default=None, help="评估迭代数")
+    parser.add_argument("--eval-batch-size", type=int, default=None, help="评估批量")
+    parser.add_argument("--max-data-len", type=int, default=None, help="训练片段最大长度")
+    parser.add_argument(
+        "--data-limit", type=int, default=None, help="仅使用前 N 条数据，0 表示全部"
+    )
+    parser.add_argument(
+        "--save-iters", type=int, default=None, help="模型保存间隔，0 表示不保存"
+    )
+    parser.add_argument(
+        "--load-model",
+        action="store_true",
+        help="从模型目录最新 checkpoint 续训",
+    )
+    parser.add_argument(
+        "--warmup-iters", type=int, default=None, help="学习率预热步数"
+    )
+    parser.add_argument("--model-dir", type=Path, default=None, help="模型保存/加载目录")
+    args = parser.parse_args()
 
-    if load_model == False:
+    normal_defaults = dict(
+        max_steps=0,
+        batch_size=64,
+        accum_steps=8,
+        eval_interval=100,
+        eval_iters=10,
+        eval_batch_size=8,
+        max_data_len=128,
+        data_limit=0,
+        save_iters=10000,
+        warmup_iters=4096,
+    )
+    quick_defaults = dict(
+        max_steps=20,
+        batch_size=16,
+        accum_steps=1,
+        eval_interval=5,
+        eval_iters=2,
+        eval_batch_size=4,
+        max_data_len=64,
+        data_limit=2000,
+        save_iters=0,
+        warmup_iters=20,
+    )
+    defaults = quick_defaults if args.quick else normal_defaults
+    for key, value in defaults.items():
+        if getattr(args, key) is None:
+            setattr(args, key, value)
+
+    if args.max_data_len < 1 or args.max_data_len > 128:
+        parser.error("--max-data-len 必须在 1 到 128 之间")
+    if args.max_steps < 0 or args.data_limit < 0 or args.warmup_iters < 1:
+        parser.error("--max-steps、--data-limit 不能为负，--warmup-iters 必须大于 0")
+
+    if args.model_dir is None:
+        dir_name = "model_quick" if args.quick else "model"
+        args.model_dir = PROJECT_ROOT / "llm_translator" / dir_name
+    else:
+        args.model_dir = (
+            args.model_dir
+            if args.model_dir.is_absolute()
+            else PROJECT_ROOT / args.model_dir
+        )
+    args.log_dir = PROJECT_ROOT / "tf-logs" / (
+        "llm_translator_quick" if args.quick else "llm_translator"
+    )
+    return args
+
+
+def train() -> None:
+    args = parse_args()
+    model_dir = args.model_dir
+    data_dir = DATA_BUFFER / "pretrain_t2t_mini"
+
+    train_env = model_env.TrainEnv()
+    train_env.setup_tensorboard(args.log_dir)
+    print(f"设备: {train_env.device}")
+    if train_env.device.type == "cuda":
+        print(f"GPU: {torch.cuda.get_device_name(train_env.device)}")
+
+    if not args.load_model:
         with (data_dir / "character_mapper.pkl").open("rb") as f:
             character_mapper: CharacterMapper = pickle.load(f)
         model = LLMTranslatorModel(
@@ -40,11 +126,11 @@ def train() -> None:
         train_env.set_model(model)
     else:
         train_env.load_latest_model(save_dir=model_dir)
-    train_env.model_summary(input_size=(1, 128))
+    train_env.model_summary(input_size=(1, args.max_data_len))
 
     train_env.setup_optimizers(
         learning_rate=2e-4,
-        warmup_iters=4096,
+        warmup_iters=args.warmup_iters,
         cos_T_0=1024 * 16,
         cos_T_mult=2,
         cos_eta_min=1e-7,
@@ -54,16 +140,29 @@ def train() -> None:
         data_dir / "train_data.pt",
         data_dir / "val_data.pt",
     )
+    if args.data_limit > 0:
+        assert train_env.train_data is not None
+        assert train_env.val_data is not None
+        train_env.train_data = train_env.train_data[: args.data_limit]
+        train_env.val_data = train_env.val_data[: args.data_limit]
+
+    print(
+        f"训练配置: batch_size={args.batch_size}, accum_steps={args.accum_steps}, "
+        f"max_data_len={args.max_data_len}, max_steps={args.max_steps}, "
+        f"eval_interval={args.eval_interval}, data_limit={args.data_limit}, "
+        f"warmup_iters={args.warmup_iters}"
+    )
 
     train_env.train_loop(
-        save_iters=10000,
-        eval_interval=1000,
-        batch_size=16,  # 第二段在完整上下文上输出词表分布，单批显存需求高于旧结构
-        eval_iters=10,
-        max_data_len=128,
+        save_iters=args.save_iters,
+        eval_interval=args.eval_interval,
+        batch_size=args.batch_size,  # 第二段在完整上下文上输出词表分布，单批显存需求高于旧结构
+        eval_iters=args.eval_iters,
+        max_data_len=args.max_data_len,
         save_dir=model_dir,
-        accum_steps=32,  # 有效 batch = 16 * 32 = 512
-        eval_batch_size=8,
+        accum_steps=args.accum_steps,  # 正常模式有效 batch = 64 * 8 = 512
+        eval_batch_size=args.eval_batch_size,
+        max_steps=args.max_steps,
     )
 
 

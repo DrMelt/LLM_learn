@@ -5,6 +5,7 @@ from pathlib import Path
 import torch
 from torch.nn import functional as F
 
+from shared.data import load_data_tensors, load_torch_mmap
 from shared.device import DEVICE
 from shared.paths import DATA_BUFFER, PROJECT_ROOT
 
@@ -76,7 +77,7 @@ def make_source_batch(
             )
             span = torch.cat([pad, entry])
         rows.append(span)
-    return torch.stack(rows)
+    return torch.stack(rows).long()
 
 
 def build_cache(
@@ -88,21 +89,23 @@ def build_cache(
     codec_id: str,
 ) -> None:
     block_size = codec.max_data_len
-    z_items: list[torch.Tensor] = []
-    mask_items: list[torch.Tensor] = []
+    num_entries = len(data)
+    # 预分配输出，避免 list 收集后再 cat 造成的峰值内存翻倍
+    z_tensor = torch.empty(
+        (num_entries, codec.max_latent_len, codec.n_embd), dtype=torch.float16
+    )
+    mask_tensor = torch.empty((num_entries, codec.max_latent_len), dtype=torch.bool)
 
     with torch.no_grad():
-        for start in range(0, len(data), batch_size):
+        for start in range(0, num_entries, batch_size):
             entries = data[start : start + batch_size]
             x = make_source_batch(entries, block_size, pad_id).to(DEVICE)
             z, _, valid = codec.encode_efficient(x)
-            z_items.append(z.to("cpu", torch.float16))
-            mask_items.append(valid.to("cpu"))
+            end = start + len(entries)
+            z_tensor[start:end] = z.detach().to("cpu", torch.float16)
+            mask_tensor[start:end] = valid.detach().to("cpu")
             if start % (batch_size * 20) == 0:
-                print(f"缓存进度 {start + len(entries)} / {len(data)}")
-
-    z_tensor = torch.cat(z_items, dim=0)
-    mask_tensor = torch.cat(mask_items, dim=0)
+                print(f"缓存进度 {end} / {num_entries}")
     config = {
         "n_embd": codec.n_embd,
         "max_latent_len": codec.max_latent_len,
@@ -120,7 +123,7 @@ def build_cache(
 
 
 def load_cache(path: Path) -> tuple[torch.Tensor, torch.Tensor, dict]:
-    payload = torch.load(resolve(path), weights_only=False)
+    payload = load_torch_mmap(resolve(path))
     return payload["z"], payload["valid"], payload["config"]
 
 
@@ -154,7 +157,7 @@ def ensure_cache(
         print(f"缓存配置不一致，重建 {cache_path}")
 
     data_path = data_dir / f"{split}_data.pt"
-    data = torch.load(data_path, weights_only=False)
+    data = load_data_tensors(data_path)
     if max_entries > 0:
         data = data[:max_entries]
     build_cache(

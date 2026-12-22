@@ -7,6 +7,7 @@ from torch.optim.lr_scheduler import LRScheduler
 from torch.utils.tensorboard import SummaryWriter
 from torchinfo import summary
 
+from .data import load_data_tensors
 from .device import DEVICE
 from .model_base import LLM_ModelBase
 
@@ -104,8 +105,8 @@ class TrainEnv:
         self, train_data_path: Path, val_data_path: Path
     ) -> tuple[list[torch.Tensor], list[torch.Tensor]]:
         """加载训练和验证数据（list[torch.Tensor]）"""
-        self.train_data = cast(list[torch.Tensor], torch.load(train_data_path))
-        self.val_data = cast(list[torch.Tensor], torch.load(val_data_path))
+        self.train_data = load_data_tensors(train_data_path)
+        self.val_data = load_data_tensors(val_data_path)
         return self.train_data, self.val_data
 
     def setup_tensorboard(self, log_dir: Path) -> SummaryWriter:
@@ -215,17 +216,19 @@ class TrainEnv:
         save_dir: Path,
         accum_steps: int = 1,
         eval_batch_size: int | None = None,
+        max_steps: int = 0,
     ) -> None:
-        """训练循环。``accum_steps`` 为梯度累积步数；``eval_batch_size`` 为 None 时沿用 ``batch_size``。"""
+        """训练循环。``accum_steps`` 为梯度累积步数；``eval_batch_size`` 为 None 时沿用 ``batch_size``。
+        ``max_steps`` 大于 0 时训练到该步数后停止，0 表示无限训练。"""
         assert self.model is not None, "请先初始化模型"
 
         eval_batch: int = eval_batch_size if eval_batch_size is not None else batch_size
 
         while True:
-            if self.model.iter_n % save_iters == 0:
+            if save_iters > 0 and self.model.iter_n % save_iters == 0:
                 self.save_model(save_dir=save_dir)
 
-            if self.model.iter_n % eval_interval == 0:
+            if eval_interval > 0 and self.model.iter_n % eval_interval == 0:
                 losses = self.evaluate_model(
                     batch_size=eval_batch,
                     eval_iters=eval_iters,
@@ -237,6 +240,9 @@ class TrainEnv:
                 self.log_metrics(
                     losses=losses,
                 )
+
+            if max_steps > 0 and self.model.iter_n >= max_steps:
+                break
 
             self.train_step(
                 batch_size=batch_size,

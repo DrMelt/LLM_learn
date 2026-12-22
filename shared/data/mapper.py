@@ -22,15 +22,22 @@ class CharacterMapper:
     def __init__(
         self,
         chars_in: Iterable[str],
-        max_vocab_size: int = 32768,
+        max_vocab_size: int | None = None,
         reserved_slots: int = 32,
     ):
-        self.max_vocab_size = max_vocab_size
         self.reserved_slots = reserved_slots
-
         self.pad_token = "<PAD>"
         self.unk_token = "<UNK>"
 
+        if max_vocab_size is None:
+            # 未指定上限时，按实际字符数精确设表，避免为未使用槽位分配模型参数
+            unique_chars = list(dict.fromkeys(chars_in))
+            max_vocab_size = reserved_slots + len(unique_chars)
+            chars_in = unique_chars
+        elif max_vocab_size < reserved_slots:
+            raise ValueError("max_vocab_size 不能小于 reserved_slots")
+
+        self.max_vocab_size = max_vocab_size
         self.chars = self._build_vocab(chars_in)
         self.stoi = {ch: i for i, ch in enumerate(self.chars)}
         self.itos = {i: ch for i, ch in enumerate(self.chars)}

@@ -4,7 +4,7 @@ from pathlib import Path
 import torch
 
 from llm_translator import LLMTranslatorModel
-from shared.data import get_autoencode_batch
+from shared.data import get_autoencode_batch, load_data_tensors
 from shared.device import DEVICE
 from shared.paths import DATA_BUFFER, PROJECT_ROOT
 
@@ -23,7 +23,7 @@ def parse_args() -> argparse.Namespace:
         default=DATA_BUFFER / "pretrain_t2t_mini",
         help="包含数据张量的目录",
     )
-    parser.add_argument("--split", choices=["train", "val"], default="val")
+    parser.add_argument("--split", choices=["train", "val", "test"], default="val")
     parser.add_argument("--batch-size", type=int, default=16)
     parser.add_argument(
         "--block-size",
@@ -51,7 +51,7 @@ def main() -> None:
 
     mapper = model.vocab_map
     data_dir = resolve(args.data_dir)
-    data = torch.load(data_dir / f"{args.split}_data.pt", weights_only=False)
+    data = load_data_tensors(data_dir / f"{args.split}_data.pt")
 
     block_size = min(args.block_size or model.max_data_len, model.max_data_len)
     data = [entry for entry in data if entry.size(0) >= block_size]

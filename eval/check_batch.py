@@ -2,7 +2,7 @@ import pickle
 
 import torch
 
-from shared.data import CharacterMapper, get_batch
+from shared.data import CharacterMapper, get_batch, load_data_tensors
 from shared.paths import DATA_BUFFER
 
 
@@ -77,12 +77,8 @@ def check_pretrain_t2t_mini() -> None:
     print(f"pad_token: {mapper.pad_token!r} -> index {mapper.stoi[mapper.pad_token]}")
     print(f"unk_token: {mapper.unk_token!r} -> index {mapper.stoi[mapper.unk_token]}")
 
-    train_data: list[torch.Tensor] = torch.load(
-        buffer_dir / "train_data.pt", weights_only=False
-    )
-    val_data: list[torch.Tensor] = torch.load(
-        buffer_dir / "val_data.pt", weights_only=False
-    )
+    train_data: list[torch.Tensor] = load_data_tensors(buffer_dir / "train_data.pt")
+    val_data: list[torch.Tensor] = load_data_tensors(buffer_dir / "val_data.pt")
     print(f"加载完成 — 训练集 {len(train_data)} 个条目, 验证集 {len(val_data)} 个条目")
 
     print(
