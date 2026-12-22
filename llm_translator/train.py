@@ -18,13 +18,19 @@ def parse_args() -> argparse.Namespace:
         action="store_true",
         help="快速验证模式：小批量、短序列、少量步数且不保存模型",
     )
-    parser.add_argument("--max-steps", type=int, default=None, help="最多训练步数，0 表示无限训练")
+    parser.add_argument(
+        "--max-steps", type=int, default=None, help="最多训练步数，0 表示无限训练"
+    )
     parser.add_argument("--batch-size", type=int, default=None, help="单次前向批量")
     parser.add_argument("--accum-steps", type=int, default=None, help="梯度累积步数")
-    parser.add_argument("--eval-interval", type=int, default=None, help="评估与日志间隔")
+    parser.add_argument(
+        "--eval-interval", type=int, default=None, help="评估与日志间隔"
+    )
     parser.add_argument("--eval-iters", type=int, default=None, help="评估迭代数")
     parser.add_argument("--eval-batch-size", type=int, default=None, help="评估批量")
-    parser.add_argument("--max-data-len", type=int, default=None, help="训练片段最大长度")
+    parser.add_argument(
+        "--max-data-len", type=int, default=None, help="训练片段最大长度"
+    )
     parser.add_argument(
         "--data-limit", type=int, default=None, help="仅使用前 N 条数据，0 表示全部"
     )
@@ -36,10 +42,10 @@ def parse_args() -> argparse.Namespace:
         action="store_true",
         help="从模型目录最新 checkpoint 续训",
     )
+    parser.add_argument("--warmup-iters", type=int, default=None, help="学习率预热步数")
     parser.add_argument(
-        "--warmup-iters", type=int, default=None, help="学习率预热步数"
+        "--model-dir", type=Path, default=None, help="模型保存/加载目录"
     )
-    parser.add_argument("--model-dir", type=Path, default=None, help="模型保存/加载目录")
     args = parser.parse_args()
 
     normal_defaults = dict(
@@ -85,8 +91,10 @@ def parse_args() -> argparse.Namespace:
             if args.model_dir.is_absolute()
             else PROJECT_ROOT / args.model_dir
         )
-    args.log_dir = PROJECT_ROOT / "tf-logs" / (
-        "llm_translator_quick" if args.quick else "llm_translator"
+    args.log_dir = (
+        PROJECT_ROOT
+        / "tf-logs"
+        / ("llm_translator_quick" if args.quick else "llm_translator")
     )
     return args
 
@@ -114,17 +122,21 @@ def train() -> None:
             max_latent_len=64,
             max_data_len=128,
             stop_threshold=0.5,
-            length_price_init=0.5,
+            length_price_init=0.0,
             ce_target=2.5,
             price_lr=0.01,
-            length_price_min=1e-3,
+            length_price_min=0.0,
             length_price_max=2.0,
             ce_ema_beta=0.9,
             latent_variance_weight=0.1,
-            latent_covariance_weight=0.01,
+            latent_covariance_weight=0.05,
             latent_norm_weight=0.0,
             variance_target=0.2,
-            human_stop_weight=0.1,
+            human_stop_weight=0.5,
+            prior_n_layer=4,
+            prior_mse_weight=0.1,
+            prior_stop_weight=0.1,
+            sample_stop=True,
         )
         train_env.set_model(model)
     else:

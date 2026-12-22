@@ -41,6 +41,8 @@ class EfficientPrior(nn.Module):
 
         self.apply(self._init_weights)
         nn.init.normal_(self.start_embedding, mean=0.0, std=0.02)
+        # 残差块堆叠会放大隐藏状态尺度，缩小输出初始权重避免初始 MSE 过大
+        nn.init.normal_(self.output.weight, mean=0.0, std=0.01)
         nn.init.constant_(self.stop_head.bias, -2.0)
 
     def _init_weights(self, module: nn.Module) -> None:
@@ -69,9 +71,7 @@ class EfficientPrior(nn.Module):
 
         start = self.start_embedding.unsqueeze(0).expand(B, 1, -1)
         inputs = torch.cat([start, z[:, :-1]], dim=1)
-        first_valid = torch.ones(
-            (B, 1), dtype=torch.bool, device=z.device
-        )
+        first_valid = torch.ones((B, 1), dtype=torch.bool, device=z.device)
         input_valid = torch.cat([first_valid, valid_mask[:, :-1]], dim=1)
         bias = self._mask_bias(input_valid)
 
@@ -103,15 +103,13 @@ class EfficientPrior(nn.Module):
 
         for t in range(limit):
             positions = torch.arange(t + 1, device=device)
-            x = self.input_norm(prefix) + self.position_embedding(
-                positions
-            ).unsqueeze(0)
+            x = self.input_norm(prefix) + self.position_embedding(positions).unsqueeze(
+                0
+            )
             for block in self.blocks:
                 x = block(x)
             pred = self.output(x[:, -1])
-            stop_prob = torch.sigmoid(
-                self.stop_head(x[:, -1]).squeeze(-1)
-            )
+            stop_prob = torch.sigmoid(self.stop_head(x[:, -1]).squeeze(-1))
             generated.append(pred)
             newly_stopped = (~finished) & (stop_prob >= stop_threshold)
             lengths[newly_stopped] = t + 1

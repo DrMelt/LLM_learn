@@ -4,25 +4,18 @@ from pathlib import Path
 import torch
 
 from shared.device import DEVICE
-from shared.paths import DATA_BUFFER, PROJECT_ROOT
+from shared.paths import PROJECT_ROOT
 
 from .llm_translator import LLMTranslatorModel
-from .prior import EfficientPrior
 
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="从高效向量先验采样并解码人类文本")
     parser.add_argument(
-        "--codec",
+        "--model",
         type=Path,
         default=PROJECT_ROOT / "llm_translator" / "model" / "model_0.pth",
-        help="自编码器 checkpoint 路径",
-    )
-    parser.add_argument(
-        "--prior",
-        type=Path,
-        default=DATA_BUFFER / "prior_cache" / "prior.pth",
-        help="先验模型 checkpoint 路径",
+        help="联合训练模型 checkpoint 路径",
     )
     parser.add_argument("--count", type=int, default=4)
     parser.add_argument("--max-latent-len", type=int, default=0)
@@ -43,19 +36,17 @@ def resolve(path: Path) -> Path:
 
 def main() -> None:
     args = parse_args()
-    codec = torch.load(resolve(args.codec), weights_only=False).to(DEVICE).eval()
+    codec = torch.load(resolve(args.model), weights_only=False).to(DEVICE).eval()
     assert isinstance(codec, LLMTranslatorModel)
     if (
         not hasattr(codec, "encoder_blocks")
         or hasattr(codec, "direction_embedding")
         or not hasattr(codec, "human_stop_head")
+        or not hasattr(codec, "prior")
     ):
         raise RuntimeError("checkpoint 与当前结构不兼容，请重新训练")
 
-    prior = torch.load(resolve(args.prior), weights_only=False).to(DEVICE).eval()
-    assert isinstance(prior, EfficientPrior)
-    if prior.n_embd != codec.n_embd or prior.max_latent_len != codec.max_latent_len:
-        raise RuntimeError("先验与编解码器的配置不一致")
+    prior = codec.prior
 
     max_latent_len = args.max_latent_len or prior.max_latent_len
     max_new_tokens = args.max_new_tokens or codec.max_data_len
@@ -79,7 +70,9 @@ def main() -> None:
             while ids and ids[-1] == codec.pad_id:
                 ids.pop()
             text = codec.vocab_map.decode(ids)
-            outputs.append(f"样本 {index} 有效高效长度 {int(valid_mask[0].sum())}\n{text}")
+            outputs.append(
+                f"样本 {index} 有效高效长度 {int(valid_mask[0].sum())}\n{text}"
+            )
             print(outputs[-1])
 
     resolve(args.out).write_text("\n\n".join(outputs), encoding="utf-8")

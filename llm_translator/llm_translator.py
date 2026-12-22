@@ -1,4 +1,3 @@
-import math
 import random
 
 import torch
@@ -8,6 +7,8 @@ from torch.nn import functional as F
 from shared import module
 from shared.data import CharacterMapper, get_autoencode_batch
 from shared.model_base import LLM_ModelBase
+
+from .prior import EfficientPrior
 
 
 class EfficientVectorRegularizer(nn.Module):
@@ -53,10 +54,10 @@ class EfficientVectorRegularizer(nn.Module):
 
 
 class LLMTranslatorModel(LLM_ModelBase):
-    """共享主干的连续向量自编码器。
+    """共享主干的连续向量自编码器，联合训练高效向量先验。
 
     方向由输入模态、查询模态、位置表和固定输出头表达；高效头服务第一阶段，
-    自然语言头服务第二阶段。
+    自然语言头服务第二阶段；先验与解码器共享编码器学习到的高效向量。
     """
 
     def __init__(
@@ -69,10 +70,10 @@ class LLMTranslatorModel(LLM_ModelBase):
         max_latent_len: int,
         max_data_len: int,
         stop_threshold: float = 0.5,
-        length_price_init: float = 0.5,
+        length_price_init: float = 0.0,
         ce_target: float = 2.5,
         price_lr: float = 0.01,
-        length_price_min: float = 1e-3,
+        length_price_min: float = 0.0,
         length_price_max: float = 2.0,
         ce_ema_beta: float = 0.9,
         latent_variance_weight: float = 0.1,
@@ -80,6 +81,10 @@ class LLMTranslatorModel(LLM_ModelBase):
         latent_norm_weight: float = 0.0,
         variance_target: float = 0.2,
         human_stop_weight: float = 0.1,
+        prior_n_layer: int = 4,
+        prior_mse_weight: float = 0.1,
+        prior_stop_weight: float = 0.1,
+        sample_stop: bool = True,
     ):
         super().__init__(
             vocab_map=vocab_map,
@@ -91,10 +96,14 @@ class LLMTranslatorModel(LLM_ModelBase):
             raise ValueError("max_latent_len 与 max_data_len 必须大于 0")
         if not 0.0 < stop_threshold < 1.0:
             raise ValueError("stop_threshold 必须在 0 与 1 之间")
-        if length_price_min <= 0.0 or length_price_max < length_price_min:
-            raise ValueError("length_price 范围必须为正且 min <= max")
+        if length_price_min < 0.0 or length_price_max < length_price_min:
+            raise ValueError("length_price 范围必须非负且 min <= max")
         if price_lr < 0.0 or ce_ema_beta < 0.0 or ce_ema_beta >= 1.0:
             raise ValueError("price_lr 不能为负，ce_ema_beta 必须在 [0, 1) 内")
+        if prior_n_layer < 1:
+            raise ValueError("prior_n_layer 必须大于 0")
+        if prior_mse_weight < 0.0 or prior_stop_weight < 0.0:
+            raise ValueError("prior 损失权重不能为负")
 
         self.n_embd: int = n_embd
         self.max_latent_len: int = max_latent_len
@@ -107,6 +116,9 @@ class LLMTranslatorModel(LLM_ModelBase):
         self.length_price_max: float = length_price_max
         self.ce_ema_beta: float = ce_ema_beta
         self.human_stop_weight: float = human_stop_weight
+        self.prior_mse_weight: float = prior_mse_weight
+        self.prior_stop_weight: float = prior_stop_weight
+        self.sample_stop: bool = sample_stop
         self.ce_ema: float | None = None
         self.pad_id: int = vocab_map.stoi[vocab_map.pad_token]
         self.last_reg_metrics: dict[str, float] = {}
@@ -153,27 +165,15 @@ class LLMTranslatorModel(LLM_ModelBase):
         self.apply(self._init_weights)
         nn.init.normal_(self.start_embedding, mean=0.0, std=0.02)
         self.human_unembed.weight = self.human_embedding.weight
-        # 初始时让高效向量前缀接近全长，由 CE 与自适应长度价格共同决定何时收缩
-        nn.init.constant_(self.stop_head.bias, -4.0)
+        # 采样停止动作时让初始期望长度接近全长，再由重建奖励与长度价格决定收缩
+        nn.init.constant_(self.stop_head.bias, -5.0)
         nn.init.constant_(self.human_stop_head.bias, -2.0)
-
-    def __setstate__(self, state: dict) -> None:
-        """兼容旧 checkpoint：缺失的新长度价格字段用当前默认值补齐。"""
-        super().__setstate__(state)
-        defaults = {
-            "stop_threshold": 0.5,
-            "length_price": 0.5,
-            "ce_target": 2.5,
-            "price_lr": 0.01,
-            "length_price_min": 1e-3,
-            "length_price_max": 2.0,
-            "ce_ema_beta": 0.9,
-            "ce_ema": None,
-            "human_stop_weight": 0.1,
-        }
-        for name, value in defaults.items():
-            if name not in self.__dict__:
-                setattr(self, name, value)
+        self.prior: EfficientPrior = EfficientPrior(
+            n_embd=n_embd,
+            head_nums=head_nums,
+            n_layer=prior_n_layer,
+            max_latent_len=max_latent_len,
+        )
 
     def _init_weights(self, module: nn.Module) -> None:
         if isinstance(module, nn.Linear):
@@ -194,14 +194,15 @@ class LLMTranslatorModel(LLM_ModelBase):
         return (1.0 - valid.to(torch.float32)).unsqueeze(1).unsqueeze(1) * neg
 
     def _length_gates(
-        self, stop_logits: torch.Tensor
+        self, stop_logits: torch.Tensor, sample: bool = False
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """返回前缀保留门、期望保留个数与停止概率。第一个位置始终保留。
 
-        前向的保留门是前缀二值门 ``prod_k 1[stop_prob_k < threshold]``，与评估一致；
-        反向用逐位置独立的 ``keep_prob_t = 1 - stop_prob_t`` 做 straight-through，
-        避免前缀累乘导致 CE 对已关闭位置的梯度消失。期望保留个数仍按前缀软概率
-        ``prod_{k<=t} keep_prob_k`` 求和，作为长度损失的连续代理。
+        训练且 ``sample=True`` 时把停止视为概率动作：逐位置按
+        ``keep ~ Bernoulli(1 - stop_prob)`` 采样并取前缀乘积作为硬门；
+        未采样（如 ``sample_stop=False`` 训练）时按阈值前缀门并用逐位置
+        straight-through 保留 CE 梯度；评估时用确定性阈值截断。
+        期望保留个数始终按前缀软概率求和，作为策略期望长度。
         """
         stop_prob = torch.sigmoid(stop_logits)
         first = torch.zeros_like(stop_prob[:, :1])
@@ -209,12 +210,17 @@ class LLMTranslatorModel(LLM_ModelBase):
 
         keep_prob = 1.0 - stop_prob
         soft_len = torch.cumprod(keep_prob, dim=1).sum(dim=1)
-        keep_hard = (stop_prob < self.stop_threshold).to(keep_prob.dtype)
-        hard = torch.cumprod(keep_hard, dim=1)
-        if self.training and torch.is_grad_enabled():
-            gate = hard - keep_prob.detach() + keep_prob
+        if sample and torch.is_grad_enabled():
+            keep_actions = (torch.rand_like(keep_prob) < keep_prob).to(keep_prob.dtype)
+            gate = torch.cumprod(keep_actions, dim=1)
         else:
-            gate = hard
+            keep_hard = (stop_prob < self.stop_threshold).to(keep_prob.dtype)
+            hard = torch.cumprod(keep_hard, dim=1)
+            if torch.is_grad_enabled():
+                # 不采样时保留逐位置 straight-through，让 CE 仍能调整停止概率
+                gate = hard - keep_prob.detach() + keep_prob
+            else:
+                gate = hard
         return gate, soft_len, stop_prob
 
     def _update_length_price(self, ce: float) -> None:
@@ -223,10 +229,10 @@ class LLMTranslatorModel(LLM_ModelBase):
             self.ce_ema = ce
         else:
             self.ce_ema = self.ce_ema_beta * self.ce_ema + (1.0 - self.ce_ema_beta) * ce
-        ratio = math.exp(-self.price_lr * (self.ce_ema - self.ce_target))
+        delta = self.price_lr * (self.ce_target - self.ce_ema)
         self.length_price = min(
             self.length_price_max,
-            max(self.length_price_min, self.length_price * ratio),
+            max(self.length_price_min, self.length_price + delta),
         )
 
     def _run_encoder(
@@ -280,8 +286,11 @@ class LLMTranslatorModel(LLM_ModelBase):
         )
         latent_hidden = self._run_decoder(memory_x, latent_queries, None, source_bias)
         z = self.latent_norm(self.latent_proj(latent_hidden))
+        # 停止头输出作为策略动作概率；采样门不可导，策略梯度经 log_prob 回传
         stop_logits = self.stop_head(z).squeeze(-1)
-        gate, soft_len, stop_prob = self._length_gates(stop_logits)
+        gate, soft_len, stop_prob = self._length_gates(
+            stop_logits, sample=self.training and self.sample_stop
+        )
         valid_hard = gate > 0.5
 
         # 注意力掩码用硬前缀门屏蔽 encoder 内部对无效位置的访问；门控只乘在
@@ -365,12 +374,19 @@ class LLMTranslatorModel(LLM_ModelBase):
         if targets is None:
             return logits, None
 
-        loss = F.cross_entropy(
+        B = targets.shape[0]
+        human_valid = targets != self.pad_id
+        token_ce = F.cross_entropy(
             logits.reshape(-1, logits.shape[-1]),
             targets.reshape(-1),
             ignore_index=self.pad_id,
-        )
-        human_valid = targets != self.pad_id
+            reduction="none",
+        ).view(B, -1)
+        token_ce = token_ce * human_valid.to(torch.float32)
+        valid_tokens = human_valid.sum(dim=1).clamp_min(1)
+        sample_ce = token_ce.sum(dim=1) / valid_tokens
+        loss = token_ce.sum() / human_valid.sum().clamp_min(1)
+
         valid_counts = human_valid.sum(dim=1)
         last_idx = (valid_counts - 1).clamp_min(0)
         stop_target = torch.zeros_like(human_stop_logits)
@@ -383,19 +399,81 @@ class LLMTranslatorModel(LLM_ModelBase):
         ).sum() / human_valid.sum().clamp_min(1)
 
         expected_len = soft_len.mean()
-        length_loss = self.length_price * expected_len / self.max_latent_len
+        valid_len = valid_hard.sum(dim=1).to(torch.float32)
+
+        if self.training and self.sample_stop and torch.is_grad_enabled():
+            # REINFORCE：采样到的停止前缀视为动作，奖励为负的重建误差与长度代价。
+            # 基准取当前策略的期望长度和 batch 平均重建误差，降低梯度方差。
+            keep_prob = (1.0 - stop_prob).clamp_min(1e-6)
+            log_keep = torch.log(keep_prob)
+            log_stop = torch.log(stop_prob.clamp_min(1e-6))
+            log_prob = (log_keep * valid_hard.to(torch.float32)).sum(dim=1)
+            lengths = valid_hard.sum(dim=1)
+            stopped = lengths < self.max_latent_len
+            # 停止动作发生在最后一个保留位置之后（长度 1 对应索引 1）
+            stop_idx = lengths.clamp_max(self.max_latent_len - 1)
+            log_stop_at = log_stop.gather(1, stop_idx.unsqueeze(1)).squeeze(1)
+            log_prob = log_prob + torch.where(
+                stopped, log_stop_at, torch.zeros_like(log_stop_at)
+            )
+            ce_baseline = sample_ce.detach().mean()
+            advantage = -(
+                sample_ce.detach()
+                - ce_baseline
+                + self.length_price
+                * (valid_len - soft_len.detach())
+                / self.max_latent_len
+            )
+            length_loss = -(advantage * log_prob).mean()
+        else:
+            length_loss = self.length_price * expected_len / self.max_latent_len
 
         reg_total, variance, covariance, norm = self.regularizer(z, valid_hard)
-        total = (
-            loss + length_loss + reg_total + self.human_stop_weight * human_stop_loss
+
+        pred_z, prior_stop_logits = self.prior(z, valid_hard)
+        prior_mse = F.mse_loss(pred_z[valid_hard], z[valid_hard])
+        prior_lengths = valid_hard.sum(dim=1)
+        prior_last_idx = (prior_lengths - 1).clamp_min(0)
+        prior_stop_target = torch.zeros_like(prior_stop_logits)
+        prior_stop_target.scatter_(1, prior_last_idx.unsqueeze(1), 1.0)
+        prior_stop_all = F.binary_cross_entropy_with_logits(
+            prior_stop_logits, prior_stop_target, reduction="none"
         )
-        valid_len = valid_hard.sum(dim=1).to(torch.float32).mean()
+        prior_stop_loss = (
+            prior_stop_all * valid_hard.to(torch.float32)
+        ).sum() / valid_hard.sum().clamp_min(1)
+        prior_loss = (
+            self.prior_mse_weight * prior_mse + self.prior_stop_weight * prior_stop_loss
+        )
+
+        total = (
+            loss
+            + length_loss
+            + reg_total
+            + self.human_stop_weight * human_stop_loss
+            + prior_loss
+        )
+        length_cost = self.length_price * expected_len.detach() / self.max_latent_len
+        policy_value = (
+            float(length_loss.detach())
+            if self.training and self.sample_stop and torch.is_grad_enabled()
+            else 0.0
+        )
+        reward_mean = -(
+            float(sample_ce.detach().mean())
+            + self.length_price * float(valid_len.mean()) / self.max_latent_len
+        )
         self.last_reg_metrics = {
             "ce": float(loss.detach()),
-            "length": float(length_loss.detach()),
+            "length": float(length_cost),
+            "policy": policy_value,
+            "reward": reward_mean,
             "price": float(self.length_price),
             "human_stop": float(human_stop_loss.detach()),
-            "valid_len": float(valid_len.detach()),
+            "prior_mse": float(prior_mse.detach()),
+            "prior_stop": float(prior_stop_loss.detach()),
+            "prior_total": float(prior_loss.detach()),
+            "valid_len": float(valid_len.mean().detach()),
             "expected_len": float(expected_len.detach()),
             "stop": float(stop_prob.detach().mean()),
             "var": float(variance.detach()),
