@@ -20,7 +20,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--data-dir",
         type=Path,
-        default=DATA_BUFFER / "pretrain_t2t_mini",
+        default=DATA_BUFFER / "wikitext-103-raw",
         help="包含数据张量的目录",
     )
     parser.add_argument("--split", choices=["train", "val", "test"], default="val")

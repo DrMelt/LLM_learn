@@ -67,9 +67,9 @@ def check_batch() -> None:
         print()
 
 
-def check_pretrain_t2t_mini() -> None:
-    """检查 pretrain_t2t_mini 数据集的读取和采样，数据来自 data_buffer。"""
-    buffer_dir = DATA_BUFFER / "pretrain_t2t_mini"
+def check_wikitext_103_raw() -> None:
+    """检查 wikitext-103-raw 数据集的读取和采样，数据来自 data_buffer。"""
+    buffer_dir = DATA_BUFFER / "wikitext-103-raw"
 
     with open(buffer_dir / "character_mapper.pkl", "rb") as f:
         mapper: CharacterMapper = pickle.load(f)
@@ -133,6 +133,6 @@ if __name__ == "__main__":
     check_batch()
 
     print("\n" + "=" * 60)
-    print("检查 2: pretrain_t2t_mini 数据集")
+    print("检查 2: wikitext-103-raw 数据集")
     print("=" * 60)
-    check_pretrain_t2t_mini()
+    check_wikitext_103_raw()

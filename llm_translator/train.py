@@ -102,7 +102,7 @@ def parse_args() -> argparse.Namespace:
 def train() -> None:
     args = parse_args()
     model_dir = args.model_dir
-    data_dir = DATA_BUFFER / "pretrain_t2t_mini"
+    data_dir = DATA_BUFFER / "wikitext-103-raw"
 
     train_env = model_env.TrainEnv()
     train_env.setup_tensorboard(args.log_dir)

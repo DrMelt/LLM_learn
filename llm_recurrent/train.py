@@ -11,7 +11,7 @@ from .llm_recurrent import LLMRecurrentModel
 
 def train() -> None:
     model_dir = PROJECT_ROOT / "llm_recurrent" / "model"
-    data_dir = DATA_BUFFER / "pretrain_t2t_mini"
+    data_dir = DATA_BUFFER / "wikitext-103-raw"
     torch.set_float32_matmul_precision("high")
     # hyperparameters
     load_model = False  # True 时从 model_dir 中 iter 最大的 checkpoint 断点续训

@@ -39,7 +39,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--output-dir",
         type=Path,
-        default=DATA_BUFFER / "pretrain_t2t_mini",
+        default=DATA_BUFFER / "wikitext-103-raw",
         help="输出目录",
     )
     parser.add_argument(

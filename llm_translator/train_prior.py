@@ -24,7 +24,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--data-dir",
         type=Path,
-        default=DATA_BUFFER / "pretrain_t2t_mini",
+        default=DATA_BUFFER / "wikitext-103-raw",
         help="包含 train_data.pt 与 val_data.pt 的目录",
     )
     parser.add_argument(
