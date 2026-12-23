@@ -150,17 +150,15 @@ class Head(nn.Module):
 
     掩码与 ``head_size**-0.5`` 的缩放都交给 ``scaled_dot_product_attention`` 承担，
     避免物化 (B, T, T) 的注意力矩阵，显存从 O(B·T²) 降到 O(B·T)。
-    ``block_size`` 仅为兼容调用方签名而保留，不再参与计算。
+    若同时传入显式 ``attn_mask`` 与 ``is_causal=True``，会把因果掩码合并进显式掩码
+    后再调用 SDPA（新版 SDPA 不允许二者同时设置）。
     """
 
-    def __init__(self, n_embd: int, head_size: int, block_size: int):
+    def __init__(self, n_embd: int, head_size: int):
         super().__init__()
-        self.head_size = head_size
         self.key = nn.Linear(n_embd, head_size, bias=False)
         self.query = nn.Linear(n_embd, head_size, bias=False)
         self.value = nn.Linear(n_embd, head_size, bias=False)
-
-        # self.dropout = nn.Dropout(dropout)
 
     def forward(
         self,
@@ -172,6 +170,19 @@ class Head(nn.Module):
         q = self.query(x).unsqueeze(1)  # (B, 1, T, hs)
         k = self.key(x).unsqueeze(1)  # (B, 1, T, hs)
         val = self.value(x).unsqueeze(1)  # (B, 1, T, hs)
+        if attn_mask is not None and is_causal:
+            # SDPA 不允许同时传入显式掩码和 is_causal=True，把因果掩码并入显式掩码
+            L, S = q.shape[-2], k.shape[-2]
+            causal = torch.ones((L, S), dtype=torch.bool, device=q.device).tril()
+            if attn_mask.dtype == torch.bool:
+                attn_mask = attn_mask & causal
+            else:
+                causal_bias = torch.zeros(
+                    (L, S), dtype=attn_mask.dtype, device=q.device
+                )
+                causal_bias.masked_fill_(~causal, float("-inf"))
+                attn_mask = attn_mask + causal_bias
+            is_causal = False
         # is_causal=True 等价于原来的严格上三角 -inf 掩码
         out = F.scaled_dot_product_attention(
             q, k, val, attn_mask=attn_mask, is_causal=is_causal
@@ -184,7 +195,6 @@ class Head_CompleteInformation(nn.Module):
 
     def __init__(self, n_embd: int, head_size: int):
         super().__init__()
-        self.head_size = head_size
         self.key = nn.Linear(n_embd, head_size, bias=False)
         self.query = nn.Linear(n_embd, head_size, bias=False)
         self.value = nn.Linear(n_embd, head_size, bias=False)
@@ -205,7 +215,6 @@ class Head_A2B(nn.Module):
 
     def __init__(self, a_n_embd: int, b_n_embd: int, head_size: int):
         super().__init__()
-        self.head_size = head_size
         self.key = nn.Linear(a_n_embd, head_size, bias=False)
         self.query = nn.Linear(b_n_embd, head_size, bias=False)
         self.value = nn.Linear(a_n_embd, head_size, bias=False)
@@ -247,10 +256,10 @@ class Head_A2B_Lite(nn.Module):
 class MultiHeadAttention(nn.Module):
     """多个带因果掩码的自注意力头并行计算后拼接投影。"""
 
-    def __init__(self, num_heads: int, head_size: int, n_embd: int, block_size: int):
+    def __init__(self, num_heads: int, head_size: int, n_embd: int):
         super().__init__()
         self.heads = nn.ModuleList(
-            [Head(n_embd, head_size, block_size) for _ in range(num_heads)]
+            [Head(n_embd, head_size) for _ in range(num_heads)]
         )
         self.proj = nn.Linear(head_size * num_heads, n_embd, bias=False)
 
@@ -346,14 +355,13 @@ class FeedFoward(nn.Module):
 class Block(nn.Module):
     """Transformer 块：带因果掩码的注意力与前馈网络，二者均为残差连接。"""
 
-    def __init__(self, n_embd: int, n_head: int, block_size: int):
+    def __init__(self, n_embd: int, n_head: int):
         super().__init__()
 
         self.sa = MultiHeadAttention(
             num_heads=n_head,
             head_size=n_embd // n_head,
             n_embd=n_embd,
-            block_size=block_size,
         )
         self.ffwd = FeedFoward(n_embd=n_embd, active_nums=4 * n_embd)
 
@@ -403,7 +411,6 @@ class Block_Decoder(nn.Module):
             num_heads=n_head,
             head_size=n_embd // n_head,
             n_embd=n_embd,
-            block_size=0,
         )
         self.cross_sa = MultiHeadAttention_A2B(
             num_heads=n_head,
@@ -473,7 +480,6 @@ class Vec2Word(nn.Module):
     ):
         super().__init__()
         self.forecast_steps = forecast_steps
-        self.infer_embd_dim = infer_embd_dim
         # 位置嵌入生成 forecast step 的 query (forecast_steps, token_dim)
         self.position_embedding_table = nn.Embedding(forecast_steps, token_dim)
         # 用 ``MultiHeadAttention_A2B`` 从 ``inference_vec`` 中抽取 forecast_steps 个输出

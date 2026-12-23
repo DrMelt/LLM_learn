@@ -32,7 +32,7 @@ class GPTLanguageModel(nn.Module):
         )
         self.blocks: nn.Sequential = nn.Sequential(
             *[
-                Block(n_embd=n_embd, n_head=n_head, block_size=block_size)
+                Block(n_embd=n_embd, n_head=n_head)
                 for _ in range(n_layer)
             ]
         )

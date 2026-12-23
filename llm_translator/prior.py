@@ -31,7 +31,6 @@ class EfficientPrior(nn.Module):
                 module.Block(
                     n_embd=n_embd,
                     n_head=head_nums,
-                    block_size=max_latent_len,
                 )
                 for _ in range(n_layer)
             ]
