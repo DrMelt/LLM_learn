@@ -80,7 +80,7 @@ class GPTLanguageModel(nn.Module):
             # crop idx to the last block_size tokens
             idx_cond = idx[:, -self.block_size :]
             # get the predictions
-            logits, loss = self(idx_cond)
+            logits, _ = self(idx_cond)
             # focus only on the last time step
             logits = logits[:, -1, :]  # becomes (B, C)
             # apply softmax to get probabilities
@@ -111,7 +111,7 @@ if __name__ == "__main__":
     text_val = "\n".join(entries[split_idx:])
     # here are all the unique characters that occur in this text
 
-    chars: list[str] = sorted(list(set(text_train + text_val)))
+    chars: list[str] = sorted(set(text_train + text_val))
     character_mapper = CharacterMapper(chars_in=chars)
 
     print("vocab size:", character_mapper.max_vocab_size)

@@ -48,30 +48,30 @@ def parse_args() -> argparse.Namespace:
     )
     args = parser.parse_args()
 
-    normal_defaults = dict(
-        max_steps=0,
-        batch_size=64,
-        accum_steps=8,
-        eval_interval=100,
-        eval_iters=10,
-        eval_batch_size=8,
-        max_data_len=128,
-        data_limit=0,
-        save_iters=1000,
-        warmup_iters=4096,
-    )
-    quick_defaults = dict(
-        max_steps=20,
-        batch_size=16,
-        accum_steps=1,
-        eval_interval=5,
-        eval_iters=2,
-        eval_batch_size=4,
-        max_data_len=64,
-        data_limit=2000,
-        save_iters=0,
-        warmup_iters=20,
-    )
+    normal_defaults = {
+        "max_steps": 0,
+        "batch_size": 64,
+        "accum_steps": 8,
+        "eval_interval": 100,
+        "eval_iters": 10,
+        "eval_batch_size": 8,
+        "max_data_len": 128,
+        "data_limit": 0,
+        "save_iters": 1000,
+        "warmup_iters": 4096,
+    }
+    quick_defaults = {
+        "max_steps": 20,
+        "batch_size": 16,
+        "accum_steps": 1,
+        "eval_interval": 5,
+        "eval_iters": 2,
+        "eval_batch_size": 4,
+        "max_data_len": 64,
+        "data_limit": 2000,
+        "save_iters": 0,
+        "warmup_iters": 20,
+    }
     defaults = quick_defaults if args.quick else normal_defaults
     for key, value in defaults.items():
         if getattr(args, key) is None:
