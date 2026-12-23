@@ -11,7 +11,8 @@ class TranslatorTrainingMixin(LLM_ModelBase):
 
     pad_id: int
     max_data_len: int
-    last_reg_metrics: dict[str, float | torch.Tensor]
+    last_loss_metrics: dict[str, float | torch.Tensor]
+    last_train_metrics: dict[str, float | torch.Tensor]
     ce_ema: float | None
     ce_ema_beta: float
     ce_target: float
@@ -19,6 +20,7 @@ class TranslatorTrainingMixin(LLM_ModelBase):
     length_price: float
     length_price_min: float
     length_price_max: float
+    eos_id: int
 
     def _update_length_price(self, ce: float) -> None:
         """按 EMA 后的重建误差反馈长度价格：CE 高于目标时降价、允许更长。"""
@@ -43,11 +45,14 @@ class TranslatorTrainingMixin(LLM_ModelBase):
     ) -> dict[str, torch.Tensor]:
         out: dict[str, torch.Tensor] = {}
         self.eval()
+        max_content_len = self.max_data_len - 1
+        block_start = min(block_size_range[0], max_content_len)
+        block_end = min(block_size_range[1], max_content_len)
         block_size_samples: list[int] = [
-            int(v)
+            max(1, int(v))
             for v in torch.linspace(
-                block_size_range[0],
-                block_size_range[1],
+                block_start,
+                block_end,
                 steps=eval_iters,
                 dtype=torch.int32,
             ).tolist()
@@ -55,6 +60,7 @@ class TranslatorTrainingMixin(LLM_ModelBase):
         data = {"train": train_data, "val": val_data}
         for split in ["train", "val"]:
             losses = torch.zeros(eval_iters)
+            metric_totals: dict[str, torch.Tensor] = {}
             for k in range(eval_iters):
                 X, Y, has_padding = get_autoencode_batch(
                     data=data[split],
@@ -62,11 +68,28 @@ class TranslatorTrainingMixin(LLM_ModelBase):
                     batch_size=batch_size,
                     pad_value=self.pad_id,
                     return_padding=True,
+                    eos_id=self.eos_id,
                 )
                 _, loss = self(X, Y, has_padding=has_padding)
                 assert loss is not None
                 losses[k] = loss.item()
+                for name, value in self.last_loss_metrics.items():
+                    if isinstance(value, torch.Tensor):
+                        metric = value.detach().double()
+                    else:
+                        metric = torch.tensor(
+                            value, dtype=torch.float64, device=loss.device
+                        )
+                    if name not in metric_totals:
+                        metric_totals[name] = torch.zeros(
+                            (), dtype=torch.float64, device=loss.device
+                        )
+                    metric_totals[name] = metric_totals[name] + metric
             out[split] = losses.mean()
+            for name, total in metric_totals.items():
+                out[f"{split}/{name}"] = (total / max(eval_iters, 1)).to(
+                    torch.float32
+                )
         self.train()
         return out
 
@@ -81,25 +104,43 @@ class TranslatorTrainingMixin(LLM_ModelBase):
     ) -> None:
         """随机采样自编码片段，累积 ``accum_steps`` 个 micro-batch 后更新参数。"""
         optimizer.zero_grad(set_to_none=True)
-        ce_accum: torch.Tensor | None = None
+        metric_totals: dict[str, torch.Tensor] = {}
         for _ in range(accum_steps):
-            data_sample_len = random.randint(1, min(max_data_len, self.max_data_len))
+            data_sample_len = random.randint(
+                1, min(max_data_len - 1, self.max_data_len - 1)
+            )
             xb, yb, has_padding = get_autoencode_batch(
                 data=data,
                 block_size=data_sample_len,
                 batch_size=batch_size,
                 pad_value=self.pad_id,
                 return_padding=True,
+                eos_id=self.eos_id,
             )
             _, loss = self(xb, yb, has_padding=has_padding)
             assert loss is not None
-            ce = self.last_reg_metrics["ce"]
-            assert isinstance(ce, torch.Tensor)
-            ce_accum = ce.double() if ce_accum is None else ce_accum + ce.double()
+            for name, value in self.last_loss_metrics.items():
+                if isinstance(value, torch.Tensor):
+                    metric = value.detach().double()
+                else:
+                    metric = torch.tensor(
+                        value, dtype=torch.float64, device=loss.device
+                    )
+                if name not in metric_totals:
+                    metric_totals[name] = torch.zeros(
+                        (), dtype=torch.float64, device=loss.device
+                    )
+                metric_totals[name] = metric_totals[name] + metric
             (loss / accum_steps).backward()
         torch.nn.utils.clip_grad_norm_(self.parameters(), max_norm=2.0)
         optimizer.step()
         scheduler.step()
-        assert ce_accum is not None
-        self._update_length_price(float(ce_accum / accum_steps))
+        assert metric_totals
+        self.last_train_metrics = {
+            name: (total / accum_steps).to(torch.float32)
+            for name, total in metric_totals.items()
+        }
+        ce = self.last_train_metrics["token_loss"]
+        assert isinstance(ce, torch.Tensor)
+        self._update_length_price(float(ce))
         self.iter_n += 1

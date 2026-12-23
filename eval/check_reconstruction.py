@@ -48,7 +48,7 @@ def main() -> None:
     if (
         not hasattr(model, "encoder_blocks")
         or hasattr(model, "direction_embedding")
-        or not hasattr(model, "human_stop_head")
+        or not hasattr(model, "eos_id")
     ):
         raise RuntimeError("checkpoint 与当前结构不兼容，请重新训练")
 
@@ -56,7 +56,8 @@ def main() -> None:
     data_dir = resolve(args.data_dir)
     data = load_data_tensors(data_dir / f"{args.split}_data.pt")
 
-    block_size = min(args.block_size or model.max_data_len, model.max_data_len)
+    max_content_len = model.max_data_len - 1
+    block_size = min(args.block_size or max_content_len, max_content_len)
     data = [entry for entry in data if entry.size(0) >= block_size]
     if not data:
         raise ValueError(f"{args.split} 数据中没有长度达到 {block_size} 的条目")
@@ -76,6 +77,7 @@ def main() -> None:
                 batch_size=args.batch_size,
                 pad_value=model.pad_id,
                 return_padding=True,
+                eos_id=model.eos_id,
             )
             logits, stop_overall, stop_recall = model.eval_reconstruction(
                 x, y, has_padding=has_padding
@@ -89,7 +91,7 @@ def main() -> None:
 
             pred = logits.argmax(dim=-1)
             valid = x != model.pad_id
-            correct += int(((pred == x) & valid).sum())
+            correct += int(((pred[:, : x.shape[1]] == x) & valid).sum())
             total += int(valid.sum())
 
             stop_overall_sum += stop_overall
@@ -98,11 +100,14 @@ def main() -> None:
             if len(samples) < args.show:
                 for i in range(min(args.show - len(samples), x.shape[0])):
                     valid_i = valid[i]
+                    pred_ids = pred[i, : x.shape[1]][valid_i].tolist()
+                    if model.eos_id in pred_ids:
+                        pred_ids = pred_ids[: pred_ids.index(model.eos_id)]
                     samples.append(
                         "输入: "
                         + mapper.decode(x[i][valid_i].tolist())
                         + "\n重建: "
-                        + mapper.decode(pred[i][valid_i].tolist())
+                        + mapper.decode(pred_ids)
                     )
 
     print(
@@ -111,8 +116,8 @@ def main() -> None:
     )
     print(f"交叉熵: {ce_sum / max(args.iters, 1):.4f}")
     print(f"字符准确率: {correct / max(total, 1):.4f}")
-    print(f"人类停止整体准确率: {stop_overall_sum / max(args.iters, 1):.4f}")
-    print(f"人类停止最后位置召回率: {stop_recall_sum / max(args.iters, 1):.4f}")
+    print(f"EOS 整体准确率: {stop_overall_sum / max(args.iters, 1):.4f}")
+    print(f"EOS 最后一列召回率: {stop_recall_sum / max(args.iters, 1):.4f}")
     for text in samples:
         print("\n" + text)
 

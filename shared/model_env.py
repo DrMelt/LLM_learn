@@ -166,24 +166,34 @@ class TrainEnv:
         torch.save(self.model, model_path)
         print(f"模型已保存到 {model_path}")
 
-    def log_metrics(self, losses: dict[str, torch.Tensor]) -> None:
-        """记录训练指标到 TensorBoard"""
+    def log_metrics(
+        self,
+        losses: dict[str, torch.Tensor],
+        train_metrics: dict[str, float | torch.Tensor] | None = None,
+    ) -> None:
+        """记录训练与评估指标到 TensorBoard"""
         assert self.writer is not None, "请先调用 setup_tensorboard"
         assert self.model is not None, "请先初始化模型"
         assert self.scheduler is not None, "请先初始化学习率调度器"
 
-        self.writer.add_scalar(
-            "Learning Rate", self.scheduler.get_last_lr()[0], self.model.iter_n
-        )
-        self.writer.add_scalar("Loss/train", losses["train"], self.model.iter_n)
-        self.writer.add_scalar("Loss/val", losses["val"], self.model.iter_n)
+        step = self.model.iter_n
+        self.writer.add_scalar("Learning Rate", self.scheduler.get_last_lr()[0], step)
+        self.writer.add_scalar("Loss/train", losses["train"], step)
+        self.writer.add_scalar("Loss/val", losses["val"], step)
 
-        reg_metrics = getattr(self.model, "last_reg_metrics", None)
-        if reg_metrics:
-            for name, value in reg_metrics.items():
+        if train_metrics is None:
+            train_metrics = getattr(self.model, "last_train_metrics", None)
+        if train_metrics:
+            for name, value in train_metrics.items():
                 if isinstance(value, torch.Tensor):
                     value = value.item()
-                self.writer.add_scalar(f"Latent/{name}", value, self.model.iter_n)
+                self.writer.add_scalar(f"Train/{name}", value, step)
+
+        for name, value in losses.items():
+            if "/" in name:
+                if isinstance(value, torch.Tensor):
+                    value = value.item()
+                self.writer.add_scalar(f"Eval/{name}", value, step)
 
     def print_training_status(self, losses: dict[str, torch.Tensor]) -> None:
         """打印训练状态"""
@@ -195,6 +205,17 @@ class TrainEnv:
         print(
             f"step {self.model.iter_n}\t{lr_str}\t train loss {losses['train']:.4e}\t val loss {losses['val']:.4e}"
         )
+        train_metrics = getattr(self.model, "last_train_metrics", None)
+        if train_metrics:
+            token_loss = float(train_metrics.get("token_loss", 0.0))
+            eos_ce = float(train_metrics.get("eos_ce", 0.0))
+            length_loss = float(train_metrics.get("length_loss", 0.0))
+            reg_loss = float(train_metrics.get("reg_loss", 0.0))
+            prior_loss = float(train_metrics.get("prior_loss", 0.0))
+            print(
+                f"\t token {token_loss:.4f} eos_ce {eos_ce:.4f} length {length_loss:.4f} "
+                f"reg {reg_loss:.4f} prior {prior_loss:.4f}"
+            )
 
     def model_summary(self, input_size: tuple[int, ...], depth: int = 3) -> None:
         """打印模型摘要信息"""
@@ -241,6 +262,7 @@ class TrainEnv:
                 )
                 self.log_metrics(
                     losses=losses,
+                    train_metrics=getattr(self.model, "last_train_metrics", None),
                 )
 
             if max_steps > 0 and self.model.iter_n >= max_steps:

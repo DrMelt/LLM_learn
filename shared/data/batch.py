@@ -92,6 +92,7 @@ def get_autoencode_batch(
     batch_size: int,
     pad_value: int = 0,
     return_padding: Literal[False] = False,
+    eos_id: int | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]: ...
 
 
@@ -103,6 +104,7 @@ def get_autoencode_batch(
     pad_value: int = 0,
     *,
     return_padding: Literal[True],
+    eos_id: int | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, bool]: ...
 
 
@@ -112,10 +114,11 @@ def get_autoencode_batch(
     batch_size: int,
     pad_value: int = 0,
     return_padding: bool = False,
+    eos_id: int | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor] | tuple[torch.Tensor, torch.Tensor, bool]:
-    """自编码采样：源与目标使用同一文本片段。"""
+    """自编码采样：源为内容片段，目标在内容末尾追加可选的 EOS。"""
     if return_padding:
-        return get_batch(
+        x, y, has_padding = get_batch(
             data=data,
             block_size=block_size,
             batch_size=batch_size,
@@ -124,11 +127,24 @@ def get_autoencode_batch(
             pad_value=pad_value,
             return_padding=True,
         )
-    return get_batch(
-        data=data,
-        block_size=block_size,
-        batch_size=batch_size,
-        target_len=block_size,
-        target_offset=0,
-        pad_value=pad_value,
-    )
+    else:
+        x, y = get_batch(
+            data=data,
+            block_size=block_size,
+            batch_size=batch_size,
+            target_len=block_size,
+            target_offset=0,
+            pad_value=pad_value,
+        )
+        has_padding = False
+    if eos_id is not None:
+        y = torch.cat(
+            [
+                y,
+                torch.full((batch_size, 1), eos_id, dtype=y.dtype, device=y.device),
+            ],
+            dim=1,
+        )
+    if return_padding:
+        return x, y, has_padding
+    return x, y

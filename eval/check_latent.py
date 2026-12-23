@@ -45,7 +45,7 @@ def main() -> None:
     if (
         not hasattr(model, "encoder_blocks")
         or hasattr(model, "direction_embedding")
-        or not hasattr(model, "human_stop_head")
+        or not hasattr(model, "eos_id")
     ):
         raise RuntimeError("checkpoint 与当前结构不兼容，请重新训练")
 
@@ -53,7 +53,8 @@ def main() -> None:
     data_dir = resolve(args.data_dir)
     data = load_data_tensors(data_dir / f"{args.split}_data.pt")
 
-    block_size = min(args.block_size or model.max_data_len, model.max_data_len)
+    max_content_len = model.max_data_len - 1
+    block_size = min(args.block_size or max_content_len, max_content_len)
     data = [entry for entry in data if entry.size(0) >= block_size]
     if not data:
         raise ValueError(f"{args.split} 数据中没有长度达到 {block_size} 的条目")

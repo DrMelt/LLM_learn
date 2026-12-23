@@ -7,7 +7,8 @@ class CharacterMapper:
     词表结构（前 ``reserved_slots`` 个位置固定预留）：
     - 索引 0 : ``<PAD>``   — 填充符号
     - 索引 1 : ``<UNK>``   — 未知字符
-    - 索引 2 … ``reserved_slots-1`` : ``<RESERVED_n>`` — 占位符，供后续扩展
+    - 索引 2 : ``<EOS>``   — 解码结束符号
+    - 索引 3 … ``reserved_slots-1`` : ``<RESERVED_n>`` — 占位符，供后续扩展
     - 索引 ``reserved_slots`` … : 实际字符
     """
 
@@ -15,6 +16,7 @@ class CharacterMapper:
     reserved_slots: int
     pad_token: str
     unk_token: str
+    eos_token: str
     chars: list[str]
     stoi: dict[str, int]
     itos: dict[int, str]
@@ -28,6 +30,7 @@ class CharacterMapper:
         self.reserved_slots = reserved_slots
         self.pad_token = "<PAD>"
         self.unk_token = "<UNK>"
+        self.eos_token = "<EOS>"
 
         if max_vocab_size is None:
             # 未指定上限时，按实际字符数精确设表，避免为未使用槽位分配模型参数
@@ -47,7 +50,7 @@ class CharacterMapper:
         seen: set[str] = set()
         chars: list[str] = []
 
-        fixed_tokens = (self.pad_token, self.unk_token)
+        fixed_tokens = (self.pad_token, self.unk_token, self.eos_token)
         for token in fixed_tokens:
             seen.add(token)
             chars.append(token)

@@ -40,7 +40,7 @@ class LLMTranslatorModel(TranslatorTrainingMixin):
         latent_covariance_weight: float = 0.01,
         latent_norm_weight: float = 0.0,
         variance_target: float = 0.2,
-        human_stop_weight: float = 0.1,
+        eos_weight: float = 1.0,
         prior_n_layer: int = 4,
         prior_mse_weight: float = 0.1,
         prior_stop_weight: float = 0.1,
@@ -60,6 +60,7 @@ class LLMTranslatorModel(TranslatorTrainingMixin):
             length_price_max=length_price_max,
             price_lr=price_lr,
             ce_ema_beta=ce_ema_beta,
+            eos_weight=eos_weight,
             prior_n_layer=prior_n_layer,
             prior_mse_weight=prior_mse_weight,
             prior_stop_weight=prior_stop_weight,
@@ -75,13 +76,15 @@ class LLMTranslatorModel(TranslatorTrainingMixin):
         self.length_price_min: float = length_price_min
         self.length_price_max: float = length_price_max
         self.ce_ema_beta: float = ce_ema_beta
-        self.human_stop_weight: float = human_stop_weight
+        self.eos_weight: float = eos_weight
         self.prior_mse_weight: float = prior_mse_weight
         self.prior_stop_weight: float = prior_stop_weight
         self.sample_stop: bool = sample_stop
         self.ce_ema: float | None = None
         self.pad_id: int = vocab_map.stoi[vocab_map.pad_token]
-        self.last_reg_metrics: dict[str, float | torch.Tensor] = {}
+        self.eos_id: int = vocab_map.stoi[vocab_map.eos_token]
+        self.last_loss_metrics: dict[str, float | torch.Tensor] = {}
+        self.last_train_metrics: dict[str, float | torch.Tensor] = {}
 
         self.human_embedding: nn.Embedding = nn.Embedding(
             vocab_map.max_vocab_size, n_embd
@@ -93,7 +96,6 @@ class LLMTranslatorModel(TranslatorTrainingMixin):
         self.latent_proj: nn.Linear = nn.Linear(n_embd, n_embd, bias=False)
         self.latent_norm: nn.LayerNorm = nn.LayerNorm(n_embd)
         self.stop_head: nn.Linear = nn.Linear(n_embd, 1)
-        self.human_stop_head: nn.Linear = nn.Linear(n_embd, 1)
         self.human_unembed: nn.Linear = nn.Linear(
             n_embd, vocab_map.max_vocab_size, bias=False
         )
@@ -127,7 +129,6 @@ class LLMTranslatorModel(TranslatorTrainingMixin):
         self.human_unembed.weight = self.human_embedding.weight
         # 采样停止动作时让初始期望长度接近全长，再由重建奖励与长度价格决定收缩
         nn.init.constant_(self.stop_head.bias, -5.0)
-        nn.init.constant_(self.human_stop_head.bias, -2.0)
         self.prior: EfficientPrior = EfficientPrior(
             n_embd=n_embd,
             head_nums=head_nums,
@@ -147,14 +148,15 @@ class LLMTranslatorModel(TranslatorTrainingMixin):
         length_price_max: float,
         price_lr: float,
         ce_ema_beta: float,
+        eos_weight: float,
         prior_n_layer: int,
         prior_mse_weight: float,
         prior_stop_weight: float,
     ) -> None:
         if n_embd % head_nums != 0:
             raise ValueError("n_embd 必须能被 head_nums 整除")
-        if max_latent_len < 1 or max_data_len < 1:
-            raise ValueError("max_latent_len 与 max_data_len 必须大于 0")
+        if max_latent_len < 1 or max_data_len < 2:
+            raise ValueError("max_latent_len 必须大于 0，max_data_len 必须大于 1")
         if not 0.0 < stop_threshold < 1.0:
             raise ValueError("stop_threshold 必须在 0 与 1 之间")
         if length_price_min < 0.0 or length_price_max < length_price_min:
@@ -163,8 +165,8 @@ class LLMTranslatorModel(TranslatorTrainingMixin):
             raise ValueError("price_lr 不能为负，ce_ema_beta 必须在 [0, 1) 内")
         if prior_n_layer < 1:
             raise ValueError("prior_n_layer 必须大于 0")
-        if prior_mse_weight < 0.0 or prior_stop_weight < 0.0:
-            raise ValueError("prior 损失权重不能为负")
+        if prior_mse_weight < 0.0 or prior_stop_weight < 0.0 or eos_weight < 0.0:
+            raise ValueError("prior 与 EOS 损失权重不能为负")
 
     def _init_weights(self, module: nn.Module) -> None:
         if isinstance(module, nn.Linear):
@@ -338,11 +340,9 @@ class LLMTranslatorModel(TranslatorTrainingMixin):
         memory_z: torch.Tensor,
         prefix_tokens: torch.Tensor,
         has_padding: bool = True,
-    ) -> tuple[torch.Tensor, torch.Tensor]:
+    ) -> torch.Tensor:
         hidden = self._human_hidden(memory_z, prefix_tokens, has_padding)
-        logits = self.human_unembed(hidden)
-        stop_logits = self.human_stop_head(hidden).squeeze(-1)
-        return logits, stop_logits
+        return self.human_unembed(hidden)
 
     def _target_offset_func(self, block_size: int) -> int:
         """自编码目标与输入同起点。"""
@@ -357,17 +357,16 @@ class LLMTranslatorModel(TranslatorTrainingMixin):
         memory_z, valid_hard, soft_len, stop_prob, z = self._efficient_source(
             idx, has_padding
         )
+        if targets is not None and targets.shape[1] > self.max_data_len:
+            raise ValueError("目标长度超过 max_data_len")
         target_ids = idx if targets is None else targets
-        logits, human_stop_logits = self._human_outputs(
-            memory_z, target_ids[:, :-1], has_padding
-        )
+        logits = self._human_outputs(memory_z, target_ids[:, :-1], has_padding)
         if targets is None:
             return logits, None
 
         policy_active = self.training and self.sample_stop and torch.is_grad_enabled()
-        total, self.last_reg_metrics = compute_losses(
+        total, self.last_loss_metrics = compute_losses(
             logits=logits,
-            human_stop_logits=human_stop_logits,
             targets=targets,
             stop_prob=stop_prob,
             valid_hard=valid_hard,
@@ -376,9 +375,10 @@ class LLMTranslatorModel(TranslatorTrainingMixin):
             regularizer=self.regularizer,
             prior=self.prior,
             pad_id=self.pad_id,
+            eos_id=self.eos_id,
+            eos_weight=self.eos_weight,
             max_latent_len=self.max_latent_len,
             length_price=self.length_price,
-            human_stop_weight=self.human_stop_weight,
             prior_mse_weight=self.prior_mse_weight,
             prior_stop_weight=self.prior_stop_weight,
             policy_active=policy_active,
@@ -398,11 +398,12 @@ class LLMTranslatorModel(TranslatorTrainingMixin):
         memory_z: torch.Tensor,
         steps: int,
         temperature: float,
-        stop_threshold: float | None = None,
+        stop_on_eos: bool = True,
     ) -> torch.Tensor:
         """带 KV cache 的逐位置解码，逐步只计算当前新位置。"""
         batch_size = memory_z.shape[0]
         device = memory_z.device
+        steps = min(steps, self.max_data_len)
         decoder_blocks = cast(
             list[module.Block_Decoder], list(self.decoder_blocks)
         )
@@ -416,13 +417,15 @@ class LLMTranslatorModel(TranslatorTrainingMixin):
 
         def step_outputs(
             t: int, prev_token: torch.Tensor | None
-        ) -> tuple[torch.Tensor, torch.Tensor]:
+        ) -> torch.Tensor:
             if prev_token is None:
                 query = (
                     self.start_embedding + self.human_target_position.weight[0]
                 ).view(1, 1, -1).expand(batch_size, 1, -1)
             else:
-                valid_buf[:, t : t + 1] = prev_token != self.pad_id
+                is_eos = prev_token == self.eos_id
+                is_pad = prev_token == self.pad_id
+                valid_buf[:, t : t + 1] = ~(is_eos | is_pad)
                 query = (
                     self.human_embedding(prev_token[:, 0])
                     + self.human_target_position.weight[t]
@@ -436,9 +439,7 @@ class LLMTranslatorModel(TranslatorTrainingMixin):
                     cross_kvs[index],
                     self_attn_mask=self_bias,
                 )
-            logits = self.human_unembed(hidden).squeeze(1)
-            stop_logits = self.human_stop_head(hidden).squeeze(1).squeeze(-1)
-            return logits, stop_logits
+            return self.human_unembed(hidden).squeeze(1)
 
         return decode_autoregressive(
             steps=steps,
@@ -446,8 +447,8 @@ class LLMTranslatorModel(TranslatorTrainingMixin):
             device=device,
             temperature=temperature,
             step_outputs=step_outputs,
-            stop_threshold=stop_threshold,
-            pad_id=self.pad_id if stop_threshold is not None else None,
+            eos_id=self.eos_id if stop_on_eos else None,
+            pad_id=self.pad_id if stop_on_eos else None,
         )
 
     @torch.no_grad()
@@ -457,9 +458,9 @@ class LLMTranslatorModel(TranslatorTrainingMixin):
         valid_mask: torch.Tensor,
         max_new_tokens: int | None = None,
         temperature: float = 0.0,
-        stop_threshold: float = 0.5,
+        stop_on_eos: bool = True,
     ) -> torch.Tensor:
-        """把任意高效向量序列解码为人类文本，遇到人类停止头即结束。"""
+        """把任意高效向量序列解码为人类文本，遇到 EOS 即结束。"""
         if z.shape[1] > self.max_latent_len:
             raise ValueError("高效序列长度超过 max_latent_len")
         memory_z = self._efficient_memory(z, valid_mask)
@@ -472,43 +473,23 @@ class LLMTranslatorModel(TranslatorTrainingMixin):
             memory_z,
             steps=steps,
             temperature=temperature,
-            stop_threshold=stop_threshold,
+            stop_on_eos=stop_on_eos,
         )
-
-    def _stop_metrics(
-        self, stop_logits: torch.Tensor, targets: torch.Tensor
-    ) -> tuple[float, float]:
-        valid = targets != self.pad_id
-        lengths = valid.sum(dim=1)
-        last_idx = (lengths - 1).clamp_min(0)
-        target = torch.zeros_like(stop_logits)
-        target.scatter_(1, last_idx.unsqueeze(1), 1.0)
-        predicted = stop_logits >= 0
-        correct = ((predicted == target.bool()) & valid).sum()
-        overall = float(correct) / max(int(valid.sum()), 1)
-        last_pred = predicted.gather(1, last_idx.unsqueeze(1)).squeeze(1)
-        last_recall = float(last_pred.to(torch.float32).mean())
-        return overall, last_recall
-
-    @torch.no_grad()
-    def human_stop_metrics(
-        self, idx: torch.Tensor, targets: torch.Tensor, has_padding: bool = True
-    ) -> tuple[float, float]:
-        """返回人类停止整体准确率与最后有效位置召回率。"""
-        memory_z, _, _, _, _ = self._efficient_source(idx, has_padding)
-        _, stop_logits = self._human_outputs(memory_z, targets[:, :-1], has_padding)
-        return self._stop_metrics(stop_logits, targets)
 
     @torch.no_grad()
     def eval_reconstruction(
         self, idx: torch.Tensor, targets: torch.Tensor, has_padding: bool = True
     ) -> tuple[torch.Tensor, float, float]:
-        """评估用一次前向返回 logits 与停止指标，避免重复编码。"""
+        """评估用一次前向返回 logits 与 EOS 指标，避免重复编码。"""
         memory_z, _, _, _, _ = self._efficient_source(idx, has_padding)
-        logits, stop_logits = self._human_outputs(
-            memory_z, targets[:, :-1], has_padding
-        )
-        overall, last_recall = self._stop_metrics(stop_logits, targets)
+        logits = self._human_outputs(memory_z, targets[:, :-1], has_padding)
+        valid = targets != self.pad_id
+        target_eos = targets == self.eos_id
+        predicted_eos = logits.argmax(dim=-1) == self.eos_id
+        correct = ((predicted_eos == target_eos) & valid).sum()
+        overall = float(correct) / max(int(valid.sum()), 1)
+        last_pred = predicted_eos[:, -1].to(torch.float32).mean()
+        last_recall = float(last_pred)
         return logits, overall, last_recall
 
     @torch.no_grad()
@@ -518,10 +499,11 @@ class LLMTranslatorModel(TranslatorTrainingMixin):
         max_new_tokens: int | None = None,
         temperature: float = 0.0,
     ) -> torch.Tensor:
-        idx = idx[:, -self.max_data_len :]
+        max_content_len = self.max_data_len - 1
+        idx = idx[:, -max_content_len:]
         memory_z, _, _, _, _ = self._efficient_source(idx)
         T = idx.shape[1]
-        steps = T if max_new_tokens is None else min(max_new_tokens, T)
+        steps = T + 1 if max_new_tokens is None else max_new_tokens
         steps = min(steps, self.max_data_len)
         return self._decode_generated(
             memory_z,

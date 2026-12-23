@@ -58,7 +58,7 @@ def load_codec(path: Path) -> LLMTranslatorModel:
     if (
         not hasattr(model, "encoder_blocks")
         or hasattr(model, "direction_embedding")
-        or not hasattr(model, "human_stop_head")
+        or not hasattr(model, "eos_id")
     ):
         raise RuntimeError("checkpoint 与当前结构不兼容，请重新训练")
     return model
@@ -88,7 +88,7 @@ def build_cache(
     pad_id: int,
     codec_id: str,
 ) -> None:
-    block_size = codec.max_data_len
+    block_size = codec.max_data_len - 1
     num_entries = len(data)
     # 预分配输出，避免 list 收集后再 cat 造成的峰值内存翻倍
     z_tensor = torch.empty(
@@ -110,6 +110,7 @@ def build_cache(
         "n_embd": codec.n_embd,
         "max_latent_len": codec.max_latent_len,
         "pad_id": pad_id,
+        "block_size": block_size,
         "codec_id": codec_id,
     }
     torch.save(
@@ -134,6 +135,7 @@ def cache_matches(
         config.get("n_embd") == codec.n_embd
         and config.get("max_latent_len") == codec.max_latent_len
         and config.get("pad_id") == codec.pad_id
+        and config.get("block_size") == codec.max_data_len - 1
         and config.get("codec_id") == codec_id
     )
 

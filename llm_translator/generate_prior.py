@@ -21,7 +21,9 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--max-latent-len", type=int, default=0)
     parser.add_argument("--max-new-tokens", type=int, default=0)
     parser.add_argument("--temperature", type=float, default=0.0)
-    parser.add_argument("--stop-threshold", type=float, default=0.5)
+    parser.add_argument("--latent-stop-threshold", type=float, default=0.5)
+    parser.add_argument("--stop-on-eos", action="store_true", default=True)
+    parser.add_argument("--no-stop-on-eos", dest="stop_on_eos", action="store_false")
     parser.add_argument(
         "--out",
         type=Path,
@@ -41,7 +43,7 @@ def main() -> None:
     if (
         not hasattr(codec, "encoder_blocks")
         or hasattr(codec, "direction_embedding")
-        or not hasattr(codec, "human_stop_head")
+        or not hasattr(codec, "eos_id")
         or not hasattr(codec, "prior")
     ):
         raise RuntimeError("checkpoint 与当前结构不兼容，请重新训练")
@@ -57,16 +59,18 @@ def main() -> None:
             z, valid_mask = prior.generate(
                 batch_size=1,
                 max_latent_len=max_latent_len,
-                stop_threshold=args.stop_threshold,
+                stop_threshold=args.latent_stop_threshold,
             )
             human = codec.decode_efficient(
                 z,
                 valid_mask,
                 max_new_tokens=max_new_tokens,
                 temperature=args.temperature,
-                stop_threshold=args.stop_threshold,
+                stop_on_eos=args.stop_on_eos,
             )
             ids = human[0].tolist()
+            if codec.eos_id in ids:
+                ids = ids[: ids.index(codec.eos_id)]
             while ids and ids[-1] == codec.pad_id:
                 ids.pop()
             text = codec.vocab_map.decode(ids)

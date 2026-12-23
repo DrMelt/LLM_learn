@@ -55,7 +55,7 @@ def main() -> None:
     if (
         not hasattr(model, "encoder_blocks")
         or hasattr(model, "direction_embedding")
-        or not hasattr(model, "human_stop_head")
+        or not hasattr(model, "eos_id")
     ):
         raise RuntimeError("checkpoint 与当前结构不兼容，请重新训练")
     character_mapper = model.vocab_map
@@ -66,13 +66,17 @@ def main() -> None:
         device=DEVICE,
     ).view(1, -1)
 
-    steps = args.max_new_tokens if args.max_new_tokens > 0 else context.shape[1]
+    steps = args.max_new_tokens if args.max_new_tokens > 0 else context.shape[1] + 1
     with torch.no_grad():
         reconstructed = model.reconstruct(
             context,
             max_new_tokens=steps,
             temperature=args.temperature,
         )[0].tolist()
+    if model.eos_id in reconstructed:
+        reconstructed = reconstructed[: reconstructed.index(model.eos_id)]
+    while reconstructed and reconstructed[-1] == model.pad_id:
+        reconstructed.pop()
     output = character_mapper.decode(reconstructed)
     if args.out is None:
         print(output)

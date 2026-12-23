@@ -77,8 +77,8 @@ def parse_args() -> argparse.Namespace:
         if getattr(args, key) is None:
             setattr(args, key, value)
 
-    if args.max_data_len < 1 or args.max_data_len > 128:
-        parser.error("--max-data-len 必须在 1 到 128 之间")
+    if args.max_data_len < 2 or args.max_data_len > 128:
+        parser.error("--max-data-len 必须在 2 到 128 之间")
     if args.max_steps < 0 or args.data_limit < 0 or args.warmup_iters < 1:
         parser.error("--max-steps、--data-limit 不能为负，--warmup-iters 必须大于 0")
 
@@ -132,7 +132,7 @@ def train() -> None:
             latent_covariance_weight=0.05,
             latent_norm_weight=0.0,
             variance_target=0.2,
-            human_stop_weight=0.5,
+            eos_weight=1.0,
             prior_n_layer=4,
             prior_mse_weight=0.1,
             prior_stop_weight=0.1,
