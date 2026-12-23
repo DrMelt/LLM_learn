@@ -145,92 +145,29 @@ class ForgetModule(nn.Module):
         return x
 
 
-class Head(nn.Module):
-    """带因果掩码的单头自注意力。
-
-    掩码与 ``head_size**-0.5`` 的缩放都交给 ``scaled_dot_product_attention`` 承担，
-    避免物化 (B, T, T) 的注意力矩阵，显存从 O(B·T²) 降到 O(B·T)。
-    若同时传入显式 ``attn_mask`` 与 ``is_causal=True``，会把因果掩码合并进显式掩码
-    后再调用 SDPA（新版 SDPA 不允许二者同时设置）。
-    """
-
-    def __init__(self, n_embd: int, head_size: int):
-        super().__init__()
-        self.key = nn.Linear(n_embd, head_size, bias=False)
-        self.query = nn.Linear(n_embd, head_size, bias=False)
-        self.value = nn.Linear(n_embd, head_size, bias=False)
-
-    def forward(
-        self,
-        x: torch.Tensor,
-        attn_mask: torch.Tensor | None = None,
-        is_causal: bool = True,
-    ) -> torch.Tensor:
-        # 输入 (B, T, C)，输出 (B, T, head_size)
-        q = self.query(x).unsqueeze(1)  # (B, 1, T, hs)
-        k = self.key(x).unsqueeze(1)  # (B, 1, T, hs)
-        val = self.value(x).unsqueeze(1)  # (B, 1, T, hs)
-        if attn_mask is not None and is_causal:
-            # SDPA 不允许同时传入显式掩码和 is_causal=True，把因果掩码并入显式掩码
-            L, S = q.shape[-2], k.shape[-2]
-            causal = torch.ones((L, S), dtype=torch.bool, device=q.device).tril()
-            if attn_mask.dtype == torch.bool:
-                attn_mask = attn_mask & causal
-            else:
-                causal_bias = torch.zeros(
-                    (L, S), dtype=attn_mask.dtype, device=q.device
-                )
-                causal_bias.masked_fill_(~causal, float("-inf"))
-                attn_mask = attn_mask + causal_bias
-            is_causal = False
-        # is_causal=True 等价于原来的严格上三角 -inf 掩码
-        out = F.scaled_dot_product_attention(
-            q, k, val, attn_mask=attn_mask, is_causal=is_causal
-        )
-        return out.squeeze(1)
+_CAUSAL_MASK_CACHE: dict[tuple[int, int, torch.device, torch.dtype], torch.Tensor] = {}
 
 
-class Head_CompleteInformation(nn.Module):
-    """无因果掩码的单头自注意力。"""
-
-    def __init__(self, n_embd: int, head_size: int):
-        super().__init__()
-        self.key = nn.Linear(n_embd, head_size, bias=False)
-        self.query = nn.Linear(n_embd, head_size, bias=False)
-        self.value = nn.Linear(n_embd, head_size, bias=False)
-
-    def forward(
-        self, x: torch.Tensor, attn_mask: torch.Tensor | None = None
-    ) -> torch.Tensor:
-        q = self.query(x).unsqueeze(1)  # (B, 1, T, hs)
-        k = self.key(x).unsqueeze(1)  # (B, 1, T, hs)
-        val = self.value(x).unsqueeze(1)  # (B, 1, T, hs)
-        # 缩放由 SDPA 按 head_size**-0.5 处理
-        out = F.scaled_dot_product_attention(q, k, val, attn_mask=attn_mask)
-        return out.squeeze(1)
-
-
-class Head_A2B(nn.Module):
-    """序列 a 提供 key 与 value、序列 b 提供 query 的单头注意力。"""
-
-    def __init__(self, a_n_embd: int, b_n_embd: int, head_size: int):
-        super().__init__()
-        self.key = nn.Linear(a_n_embd, head_size, bias=False)
-        self.query = nn.Linear(b_n_embd, head_size, bias=False)
-        self.value = nn.Linear(a_n_embd, head_size, bias=False)
-
-    def forward(
-        self,
-        a: torch.Tensor,
-        b: torch.Tensor,
-        attn_mask: torch.Tensor | None = None,
-    ) -> torch.Tensor:
-        q = self.query(b).unsqueeze(1)  # (B, 1, b_size, hs)
-        k = self.key(a).unsqueeze(1)  # (B, 1, a_size, hs)
-        val = self.value(a).unsqueeze(1)  # (B, 1, a_size, hs)
-        # 缩放由 SDPA 按 head_size**-0.5 处理
-        out = F.scaled_dot_product_attention(q, k, val, attn_mask=attn_mask)
-        return out.squeeze(1)
+def _causal_mask(
+    length: int,
+    source_length: int,
+    device: torch.device,
+    dtype: torch.dtype,
+) -> torch.Tensor:
+    key = (length, source_length, device, dtype)
+    cached = _CAUSAL_MASK_CACHE.get(key)
+    if cached is not None:
+        return cached
+    causal = torch.ones((length, source_length), dtype=torch.bool, device=device).tril()
+    if dtype == torch.bool:
+        mask = causal
+    else:
+        mask = torch.zeros((length, source_length), dtype=dtype, device=device)
+        mask.masked_fill_(~causal, float("-inf"))
+    if len(_CAUSAL_MASK_CACHE) >= 512:
+        _CAUSAL_MASK_CACHE.clear()
+    _CAUSAL_MASK_CACHE[key] = mask
+    return mask
 
 
 class Head_A2B_Lite(nn.Module):
@@ -253,15 +190,28 @@ class Head_A2B_Lite(nn.Module):
         return out
 
 
+def _split_heads(
+    t: torch.Tensor, num_heads: int, head_size: int
+) -> torch.Tensor:
+    B, T, _ = t.shape
+    return t.view(B, T, num_heads, head_size).transpose(1, 2)
+
+
+def _merge_heads(t: torch.Tensor) -> torch.Tensor:
+    B, _, T, _ = t.shape
+    return t.transpose(1, 2).reshape(B, T, -1)
+
+
 class MultiHeadAttention(nn.Module):
-    """多个带因果掩码的自注意力头并行计算后拼接投影。"""
+    """带因果掩码的多头自注意力：qkv 融合为单次投影，多头一次 SDPA 完成。"""
 
     def __init__(self, num_heads: int, head_size: int, n_embd: int):
         super().__init__()
-        self.heads = nn.ModuleList(
-            [Head(n_embd, head_size) for _ in range(num_heads)]
-        )
-        self.proj = nn.Linear(head_size * num_heads, n_embd, bias=False)
+        self.num_heads = num_heads
+        self.head_size = head_size
+        self.inner_dim = num_heads * head_size
+        self.qkv = nn.Linear(n_embd, 3 * self.inner_dim, bias=False)
+        self.proj = nn.Linear(self.inner_dim, n_embd, bias=False)
 
     def forward(
         self,
@@ -269,35 +219,62 @@ class MultiHeadAttention(nn.Module):
         attn_mask: torch.Tensor | None = None,
         is_causal: bool = True,
     ) -> torch.Tensor:
-        out = torch.cat(
-            [
-                head(x, attn_mask=attn_mask, is_causal=is_causal)
-                for head in self.heads
-            ],
-            dim=-1,
+        T = x.shape[1]
+        q, k, v = self.qkv(x).split(self.inner_dim, dim=-1)
+        q = _split_heads(q, self.num_heads, self.head_size)
+        k = _split_heads(k, self.num_heads, self.head_size)
+        v = _split_heads(v, self.num_heads, self.head_size)
+        if attn_mask is not None and is_causal:
+            causal_mask = _causal_mask(T, T, x.device, attn_mask.dtype)
+            if attn_mask.dtype == torch.bool:
+                attn_mask = attn_mask & causal_mask
+            else:
+                attn_mask = attn_mask + causal_mask
+            is_causal = False
+        out = F.scaled_dot_product_attention(
+            q, k, v, attn_mask=attn_mask, is_causal=is_causal
         )
-        out = self.proj(out)
-        return out
+        return self.proj(_merge_heads(out))
+
+    def forward_step(
+        self,
+        x: torch.Tensor,
+        kv_cache: tuple[torch.Tensor, torch.Tensor] | None,
+        attn_mask: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, tuple[torch.Tensor, torch.Tensor]]:
+        """增量前向：x 为单个位置 (B, 1, C)，返回输出与更新后的 (k, v) 缓存。"""
+        q, k, v = self.qkv(x).split(self.inner_dim, dim=-1)
+        q = _split_heads(q, self.num_heads, self.head_size)
+        k = _split_heads(k, self.num_heads, self.head_size)
+        v = _split_heads(v, self.num_heads, self.head_size)
+        if kv_cache is not None:
+            k = torch.cat([kv_cache[0], k], dim=2)
+            v = torch.cat([kv_cache[1], v], dim=2)
+        # 当前位置位于序列末尾，对已有前缀全可见，无需因果掩码
+        out = F.scaled_dot_product_attention(q, k, v, attn_mask=attn_mask)
+        return self.proj(_merge_heads(out)), (k, v)
 
 
 class MultiHeadAttention_CompleteInformation(nn.Module):
-    """多个无因果掩码的自注意力头并行计算后拼接投影。"""
+    """无因果掩码的多头自注意力，投影融合为单个 qkv 线性层。"""
 
     def __init__(self, num_heads: int, head_size: int, n_embd: int):
         super().__init__()
-        self.heads = nn.ModuleList(
-            [Head_CompleteInformation(n_embd, head_size) for _ in range(num_heads)]
-        )
-        self.proj = nn.Linear(head_size * num_heads, n_embd, bias=False)
+        self.num_heads = num_heads
+        self.head_size = head_size
+        self.inner_dim = num_heads * head_size
+        self.qkv = nn.Linear(n_embd, 3 * self.inner_dim, bias=False)
+        self.proj = nn.Linear(self.inner_dim, n_embd, bias=False)
 
     def forward(
         self, x: torch.Tensor, attn_mask: torch.Tensor | None = None
     ) -> torch.Tensor:
-        out = torch.cat(
-            [head(x, attn_mask=attn_mask) for head in self.heads], dim=-1
-        )
-        out = self.proj(out)
-        return out
+        q, k, v = self.qkv(x).split(self.inner_dim, dim=-1)
+        q = _split_heads(q, self.num_heads, self.head_size)
+        k = _split_heads(k, self.num_heads, self.head_size)
+        v = _split_heads(v, self.num_heads, self.head_size)
+        out = F.scaled_dot_product_attention(q, k, v, attn_mask=attn_mask)
+        return self.proj(_merge_heads(out))
 
 
 class MultiHeadAttention_A2B(nn.Module):
@@ -305,10 +282,19 @@ class MultiHeadAttention_A2B(nn.Module):
 
     def __init__(self, num_heads: int, head_size: int, a_embd: int, b_embd: int):
         super().__init__()
-        self.heads = nn.ModuleList(
-            [Head_A2B(a_embd, b_embd, head_size) for _ in range(num_heads)]
+        self.num_heads = num_heads
+        self.head_size = head_size
+        self.inner_dim = num_heads * head_size
+        self.query = nn.Linear(b_embd, self.inner_dim, bias=False)
+        self.kv = nn.Linear(a_embd, 2 * self.inner_dim, bias=False)
+        self.proj = nn.Linear(self.inner_dim, b_embd, bias=False)
+
+    def project_kv(self, a: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        k, v = self.kv(a).split(self.inner_dim, dim=-1)
+        return (
+            _split_heads(k, self.num_heads, self.head_size),
+            _split_heads(v, self.num_heads, self.head_size),
         )
-        self.proj = nn.Linear(head_size * num_heads, b_embd, bias=False)
 
     def forward(
         self,
@@ -316,11 +302,17 @@ class MultiHeadAttention_A2B(nn.Module):
         b: torch.Tensor,
         attn_mask: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        out = torch.cat(
-            [head(a, b, attn_mask=attn_mask) for head in self.heads], dim=-1
-        )
-        out = self.proj(out)  # (B, b_size, b_embd)
-        return out
+        q = _split_heads(self.query(b), self.num_heads, self.head_size)
+        k, v = self.project_kv(a)
+        out = F.scaled_dot_product_attention(q, k, v, attn_mask=attn_mask)
+        return self.proj(_merge_heads(out))
+
+    def forward_cached(
+        self, b: torch.Tensor, kv: tuple[torch.Tensor, torch.Tensor]
+    ) -> torch.Tensor:
+        q = _split_heads(self.query(b), self.num_heads, self.head_size)
+        out = F.scaled_dot_product_attention(q, kv[0], kv[1])
+        return self.proj(_merge_heads(out))
 
 
 class MultiHeadAttention_A2B_Lite(nn.Module):
@@ -374,6 +366,17 @@ class Block(nn.Module):
         x = x + self.sa(x, attn_mask=attn_mask, is_causal=is_causal)
         x = x + self.ffwd(x)
         return x
+
+    def forward_step(
+        self,
+        x: torch.Tensor,
+        kv_cache: tuple[torch.Tensor, torch.Tensor] | None,
+        attn_mask: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, tuple[torch.Tensor, torch.Tensor]]:
+        attn_out, kv = self.sa.forward_step(x, kv_cache, attn_mask)
+        x = x + attn_out
+        x = x + self.ffwd(x)
+        return x, kv
 
 
 class Block_A2B(nn.Module):
@@ -431,6 +434,20 @@ class Block_Decoder(nn.Module):
         x = x + self.cross_sa(memory, x, attn_mask=cross_attn_mask)
         x = x + self.ffwd(x)
         return x
+
+    def forward_step(
+        self,
+        x: torch.Tensor,
+        self_kv: tuple[torch.Tensor, torch.Tensor] | None,
+        cross_kv: tuple[torch.Tensor, torch.Tensor],
+        self_attn_mask: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, tuple[torch.Tensor, torch.Tensor]]:
+        """增量解码一步：x 为 (B, 1, C)，cross_kv 已由整段 memory 预计算。"""
+        attn_out, new_self_kv = self.self_sa.forward_step(x, self_kv, self_attn_mask)
+        x = x + attn_out
+        x = x + self.cross_sa.forward_cached(x, cross_kv)
+        x = x + self.ffwd(x)
+        return x, new_self_kv
 
 
 class Block_A2B_Lite(nn.Module):

@@ -105,7 +105,7 @@ def compute_losses(
     prior_mse_weight: float,
     prior_stop_weight: float,
     policy_active: bool,
-) -> tuple[torch.Tensor, dict[str, float]]:
+) -> tuple[torch.Tensor, dict[str, float | torch.Tensor]]:
     """汇总重建、停止、长度策略、向量正则与先验损失，并返回日志指标。"""
     human_valid = targets != pad_id
     token_loss, sample_ce = masked_token_ce(logits, targets, human_valid, pad_id)
@@ -138,27 +138,30 @@ def compute_losses(
         + prior_loss
     )
     length_cost = length_price * expected_len.detach() / max_latent_len
-    policy_value = float(length_loss.detach()) if policy_active else 0.0
-    reward_mean = -(
-        float(sample_ce.detach().mean())
-        + length_price * float(valid_len.mean()) / max_latent_len
+    # 保留标量张量，避免每个 micro-batch 触发多次 GPU→CPU 同步；只在记录处转 float
+    policy_value = (
+        length_loss.detach() if policy_active else length_loss.new_zeros(())
     )
-    metrics = {
-        "ce": float(token_loss.detach()),
-        "length": float(length_cost),
+    reward_mean = -(
+        sample_ce.detach().mean()
+        + length_price * valid_len.mean() / max_latent_len
+    )
+    metrics: dict[str, float | torch.Tensor] = {
+        "ce": token_loss.detach(),
+        "length": length_cost,
         "policy": policy_value,
         "reward": reward_mean,
         "price": float(length_price),
-        "human_stop": float(human_stop_loss.detach()),
-        "prior_mse": float(prior_mse.detach()),
-        "prior_stop": float(prior_stop_loss.detach()),
-        "prior_total": float(prior_loss.detach()),
-        "valid_len": float(valid_len.mean().detach()),
-        "expected_len": float(expected_len.detach()),
-        "stop": float(stop_prob.detach().mean()),
-        "var": float(variance.detach()),
-        "cov": float(covariance.detach()),
-        "norm": float(norm.detach()),
-        "total": float(total.detach()),
+        "human_stop": human_stop_loss.detach(),
+        "prior_mse": prior_mse.detach(),
+        "prior_stop": prior_stop_loss.detach(),
+        "prior_total": prior_loss.detach(),
+        "valid_len": valid_len.mean().detach(),
+        "expected_len": expected_len.detach(),
+        "stop": stop_prob.detach().mean(),
+        "var": variance.detach(),
+        "cov": covariance.detach(),
+        "norm": norm.detach(),
+        "total": total.detach(),
     }
     return total, metrics

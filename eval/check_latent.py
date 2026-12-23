@@ -58,15 +58,16 @@ def main() -> None:
     if not data:
         raise ValueError(f"{args.split} 数据中没有长度达到 {block_size} 的条目")
 
-    x, _ = get_autoencode_batch(
+    x, _, has_padding = get_autoencode_batch(
         data=data,
         block_size=block_size,
         batch_size=args.batch_size,
         pad_value=model.pad_id,
+        return_padding=True,
     )
 
     with torch.no_grad():
-        z, stop_prob, valid_hard = model.encode_efficient(x)
+        z, stop_prob, valid_hard = model.encode_efficient(x, has_padding=has_padding)
         valid_z = z[valid_hard]
         if valid_z.shape[0] < 2:
             raise ValueError("有效高效向量不足，无法统计")

@@ -70,13 +70,16 @@ def main() -> None:
 
     with torch.no_grad():
         for _ in range(args.iters):
-            x, y = get_autoencode_batch(
+            x, y, has_padding = get_autoencode_batch(
                 data=data,
                 block_size=block_size,
                 batch_size=args.batch_size,
                 pad_value=model.pad_id,
+                return_padding=True,
             )
-            logits, _ = model(x, y)
+            logits, stop_overall, stop_recall = model.eval_reconstruction(
+                x, y, has_padding=has_padding
+            )
             loss = F.cross_entropy(
                 logits.reshape(-1, logits.shape[-1]),
                 y.reshape(-1),
@@ -89,7 +92,6 @@ def main() -> None:
             correct += int(((pred == x) & valid).sum())
             total += int(valid.sum())
 
-            stop_overall, stop_recall = model.human_stop_metrics(x, y)
             stop_overall_sum += stop_overall
             stop_recall_sum += stop_recall
 

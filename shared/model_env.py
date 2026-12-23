@@ -181,6 +181,8 @@ class TrainEnv:
         reg_metrics = getattr(self.model, "last_reg_metrics", None)
         if reg_metrics:
             for name, value in reg_metrics.items():
+                if isinstance(value, torch.Tensor):
+                    value = value.item()
                 self.writer.add_scalar(f"Latent/{name}", value, self.model.iter_n)
 
     def print_training_status(self, losses: dict[str, torch.Tensor]) -> None:

@@ -18,32 +18,42 @@ def decode_autoregressive(
     batch_size: int,
     device: torch.device,
     temperature: float,
-    next_outputs: Callable[[torch.Tensor], tuple[torch.Tensor, torch.Tensor]],
+    step_outputs: Callable[[int, torch.Tensor | None], tuple[torch.Tensor, torch.Tensor]],
     stop_threshold: float | None = None,
     pad_id: int | None = None,
 ) -> torch.Tensor:
-    """逐位置自回归解码；给出 ``stop_threshold`` 时按停止头提前结束。"""
-    generated = torch.empty((batch_size, 0), dtype=torch.long, device=device)
+    """逐位置自回归解码；给出 ``stop_threshold`` 时按停止头提前结束。
+
+    ``step_outputs(t, prev_token)`` 返回第 ``t`` 个位置的 logits ``(B, V)`` 与
+    停止 logits ``(B,)``；``prev_token`` 为上一个生成 token，首步为 ``None``。
+    由调用方在回调内维护 KV cache。
+    """
+    generated = torch.empty((batch_size, steps), dtype=torch.long, device=device)
     if stop_threshold is None:
-        for _ in range(steps):
-            logits, _ = next_outputs(generated)
-            next_token = sample_next_token(logits[:, -1, :], temperature)
-            generated = torch.cat([generated, next_token], dim=1)
+        prev_token: torch.Tensor | None = None
+        for t in range(steps):
+            logits, _ = step_outputs(t, prev_token)
+            next_token = sample_next_token(logits, temperature)
+            generated[:, t : t + 1] = next_token
+            prev_token = next_token
         return generated
 
     assert pad_id is not None
     finished = torch.zeros(batch_size, dtype=torch.bool, device=device)
-    for _ in range(steps):
-        logits, stop_logits = next_outputs(generated)
-        assert stop_logits is not None
-        next_token = sample_next_token(logits[:, -1, :], temperature)
+    end = steps
+    prev_token = None
+    for t in range(steps):
+        logits, stop_logits = step_outputs(t, prev_token)
+        next_token = sample_next_token(logits, temperature)
         next_token = torch.where(
             finished.unsqueeze(1),
             torch.full_like(next_token, pad_id),
             next_token,
         )
-        generated = torch.cat([generated, next_token], dim=1)
-        finished = finished | (stop_logits[:, -1] >= stop_threshold)
+        generated[:, t : t + 1] = next_token
+        prev_token = next_token
+        finished = finished | (stop_logits >= stop_threshold)
         if bool(finished.all()):
+            end = t + 1
             break
-    return generated
+    return generated[:, :end].contiguous()

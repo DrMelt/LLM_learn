@@ -1,3 +1,5 @@
+from typing import cast
+
 import torch
 from torch import nn
 
@@ -59,7 +61,11 @@ class EfficientPrior(nn.Module):
 
     @staticmethod
     def _mask_bias(valid: torch.Tensor, neg: float = -1e4) -> torch.Tensor:
-        return (1.0 - valid.to(torch.float32)).unsqueeze(1).unsqueeze(1) * neg
+        if valid.dtype != torch.bool:
+            return (1.0 - valid.to(torch.float32)).unsqueeze(1).unsqueeze(1) * neg
+        bias = torch.zeros(valid.shape, dtype=torch.float32, device=valid.device)
+        bias.masked_fill_(~valid, neg)
+        return bias.unsqueeze(1).unsqueeze(1)
 
     def forward(
         self, z: torch.Tensor, valid_mask: torch.Tensor
@@ -90,32 +96,37 @@ class EfficientPrior(nn.Module):
         max_latent_len: int | None = None,
         stop_threshold: float = 0.5,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        """从先验生成高效向量序列，返回向量与有效 mask。"""
+        """从先验生成高效向量序列，返回向量与有效 mask。
+
+        使用 KV cache 增量解码，每步只计算新位置。
+        """
         limit = self.max_latent_len if max_latent_len is None else max_latent_len
         limit = min(limit, self.max_latent_len)
         device = self.start_embedding.device
 
-        prefix = self.start_embedding.unsqueeze(0).expand(batch_size, 1, -1)
+        token = self.start_embedding.view(1, 1, -1).expand(batch_size, 1, -1)
+        pos_embs = self.position_embedding(torch.arange(limit, device=device))
+        blocks = cast(list[module.Block], list(self.blocks))
+        layer_kvs: list[tuple[torch.Tensor, torch.Tensor] | None] = [
+            None
+        ] * len(blocks)
         generated: list[torch.Tensor] = []
         finished = torch.zeros(batch_size, dtype=torch.bool, device=device)
         lengths = torch.zeros(batch_size, dtype=torch.long, device=device)
 
         for t in range(limit):
-            positions = torch.arange(t + 1, device=device)
-            x = self.input_norm(prefix) + self.position_embedding(positions).unsqueeze(
-                0
-            )
-            for block in self.blocks:
-                x = block(x)
-            pred = self.output(x[:, -1])
-            stop_prob = torch.sigmoid(self.stop_head(x[:, -1]).squeeze(-1))
+            x = self.input_norm(token) + pos_embs[t].view(1, 1, -1)
+            for index, block in enumerate(blocks):
+                x, layer_kvs[index] = block.forward_step(x, layer_kvs[index])
+            pred = self.output(x[:, 0])
+            stop_prob = torch.sigmoid(self.stop_head(x[:, 0]).squeeze(-1))
             generated.append(pred)
             newly_stopped = (~finished) & (stop_prob >= stop_threshold)
             lengths[newly_stopped] = t + 1
             finished = finished | newly_stopped
             if bool(finished.all()):
                 break
-            prefix = torch.cat([prefix, pred.unsqueeze(1)], dim=1)
+            token = pred.view(batch_size, 1, -1)
 
         z = torch.stack(generated, dim=1)
         lengths[lengths == 0] = z.shape[1]

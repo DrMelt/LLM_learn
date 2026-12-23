@@ -11,7 +11,7 @@ class TranslatorTrainingMixin(LLM_ModelBase):
 
     pad_id: int
     max_data_len: int
-    last_reg_metrics: dict[str, float]
+    last_reg_metrics: dict[str, float | torch.Tensor]
     ce_ema: float | None
     ce_ema_beta: float
     ce_target: float
@@ -56,13 +56,14 @@ class TranslatorTrainingMixin(LLM_ModelBase):
         for split in ["train", "val"]:
             losses = torch.zeros(eval_iters)
             for k in range(eval_iters):
-                X, Y = get_autoencode_batch(
+                X, Y, has_padding = get_autoencode_batch(
                     data=data[split],
                     block_size=block_size_samples[k],
                     batch_size=batch_size,
                     pad_value=self.pad_id,
+                    return_padding=True,
                 )
-                _, loss = self(X, Y)
+                _, loss = self(X, Y, has_padding=has_padding)
                 assert loss is not None
                 losses[k] = loss.item()
             out[split] = losses.mean()
@@ -80,21 +81,25 @@ class TranslatorTrainingMixin(LLM_ModelBase):
     ) -> None:
         """随机采样自编码片段，累积 ``accum_steps`` 个 micro-batch 后更新参数。"""
         optimizer.zero_grad(set_to_none=True)
-        ce_accum = 0.0
+        ce_accum: torch.Tensor | None = None
         for _ in range(accum_steps):
             data_sample_len = random.randint(1, min(max_data_len, self.max_data_len))
-            xb, yb = get_autoencode_batch(
+            xb, yb, has_padding = get_autoencode_batch(
                 data=data,
                 block_size=data_sample_len,
                 batch_size=batch_size,
                 pad_value=self.pad_id,
+                return_padding=True,
             )
-            _, loss = self(xb, yb)
+            _, loss = self(xb, yb, has_padding=has_padding)
             assert loss is not None
-            ce_accum += self.last_reg_metrics["ce"]
+            ce = self.last_reg_metrics["ce"]
+            assert isinstance(ce, torch.Tensor)
+            ce_accum = ce.double() if ce_accum is None else ce_accum + ce.double()
             (loss / accum_steps).backward()
         torch.nn.utils.clip_grad_norm_(self.parameters(), max_norm=2.0)
         optimizer.step()
         scheduler.step()
-        self._update_length_price(ce_accum / accum_steps)
+        assert ce_accum is not None
+        self._update_length_price(float(ce_accum / accum_steps))
         self.iter_n += 1
