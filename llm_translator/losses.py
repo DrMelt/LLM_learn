@@ -22,9 +22,10 @@ def masked_token_ce(
 ]:
     """按有效 token 归一化的交叉熵，并返回内容/EOS 的原始值与损失贡献。
 
-    返回 ``(token_loss, sample_ce, content_ce, eos_ce, content_loss, eos_loss)``：
+    返回 ``(token_loss, sample_token_ce, content_ce, eos_ce, content_loss, eos_loss)``：
     - ``token_loss``: 加权 token CE 总损失
-    - ``sample_ce``: 逐样本内容平均 CE，供长度策略奖励使用
+    - ``sample_token_ce``: 逐样本加权平均 CE（含 EOS 权重，按该样本有效 token 数归一化），
+      与 ``token_loss`` 口径一致，供长度策略奖励使用
     - ``content_ce``: 内容 token 的未加权平均 CE
     - ``eos_ce``: EOS token 的未加权平均 CE
     - ``content_loss``: 内容部分对 ``token_loss`` 的贡献
@@ -51,14 +52,15 @@ def masked_token_ce(
         token_loss = content_loss + eos_loss
         content_ce = content_sum / content_count
         eos_ce = eos_sum / eos_count
-        sample_ce = (token_ce * content_mask.to(torch.float32)).sum(
-            dim=1
-        ) / content_mask.sum(dim=1).clamp_min(1)
-        return token_loss, sample_ce, content_ce, eos_ce, content_loss, eos_loss
-    sample_ce = token_ce.sum(dim=1) / valid_mask.sum(dim=1).clamp_min(1)
+        weighted = token_ce * content_mask.to(torch.float32) + (
+            token_ce * eos_mask.to(torch.float32) * eos_weight
+        )
+        sample_token_ce = weighted.sum(dim=1) / valid_mask.sum(dim=1).clamp_min(1)
+        return token_loss, sample_token_ce, content_ce, eos_ce, content_loss, eos_loss
+    sample_token_ce = token_ce.sum(dim=1) / valid_mask.sum(dim=1).clamp_min(1)
     token_loss = token_ce.sum() / valid_count
     zero = token_ce.new_zeros(())
-    return token_loss, sample_ce, token_loss, zero, token_loss, zero
+    return token_loss, sample_token_ce, token_loss, zero, token_loss, zero
 
 
 def last_position_bce(
@@ -76,15 +78,27 @@ def last_position_bce(
     )
 
 
-def policy_length_loss(
+def _normalize_advantage(advantage: torch.Tensor) -> torch.Tensor:
+    """batch 内零均值、单位标准差标准化，降低策略梯度方差。"""
+    if advantage.shape[0] < 2:
+        return advantage
+    mean = advantage.mean()
+    std = advantage.std(unbiased=False)
+    return (advantage - mean) / std.clamp_min(1e-8)
+
+
+def policy_ce_loss(
     stop_prob: torch.Tensor,
     valid_hard: torch.Tensor,
-    soft_len: torch.Tensor,
-    sample_ce: torch.Tensor,
+    sample_token_ce: torch.Tensor,
     max_latent_len: int,
-    length_price: float,
-) -> torch.Tensor:
-    """REINFORCE 策略损失：采样停止前缀作为动作，奖励为负重建误差与长度成本。"""
+) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
+    """REINFORCE 策略损失：用 CE 优势优化离散停止前缀的采样动作。
+
+    长度约束由可微的 ``soft_len`` 直接提供，因此此函数只处理 CE 优势：
+    - CE 使用 leave-one-out batch 均值作为 baseline；
+    - batch 内 advantage 做标准化（样本数 > 1 时）。
+    """
     keep_prob = (1.0 - stop_prob).clamp_min(1e-6)
     log_keep = torch.log(keep_prob)
     log_stop = torch.log(stop_prob.clamp_min(1e-6))
@@ -97,14 +111,21 @@ def policy_length_loss(
     log_prob = log_prob + torch.where(
         stopped, log_stop_at, torch.zeros_like(log_stop_at)
     )
-    ce_baseline = sample_ce.detach().mean()
-    valid_len = valid_hard.sum(dim=1).to(torch.float32)
-    advantage = -(
-        sample_ce.detach()
-        - ce_baseline
-        + length_price * (valid_len - soft_len.detach()) / max_latent_len
-    )
-    return -(advantage * log_prob).mean()
+
+    sample_ce = sample_token_ce.detach()
+    if sample_ce.shape[0] > 1:
+        ce_baseline = (sample_ce.sum() - sample_ce) / (sample_ce.shape[0] - 1)
+    else:
+        ce_baseline = sample_ce.mean()
+    ce_advantage = -(sample_ce - ce_baseline)
+    advantage = _normalize_advantage(ce_advantage)
+    loss = -(advantage * log_prob).mean()
+    info: dict[str, torch.Tensor] = {
+        "policy_ce_advantage": ce_advantage.mean().detach(),
+        "policy_advantage_std": ce_advantage.std(unbiased=False).detach(),
+        "policy_log_prob": log_prob.mean().detach(),
+    }
+    return loss, info
 
 
 def prior_losses(
@@ -149,30 +170,39 @@ def compute_losses(
       ``norm``、``prior_mse``、``prior_stop``）未乘权重，仅用于诊断。
     """
     human_valid = targets != pad_id
-    token_loss, sample_ce, content_ce, eos_ce, content_loss, eos_loss = (
-        masked_token_ce(
-            logits,
-            targets,
-            human_valid,
-            pad_id,
-            eos_id=eos_id,
-            eos_weight=eos_weight,
-        )
+    (
+        token_loss,
+        sample_token_ce,
+        content_ce,
+        eos_ce,
+        content_loss,
+        eos_loss,
+    ) = masked_token_ce(
+        logits,
+        targets,
+        human_valid,
+        pad_id,
+        eos_id=eos_id,
+        eos_weight=eos_weight,
     )
 
     expected_len = soft_len.mean()
     valid_len = valid_hard.sum(dim=1).to(torch.float32)
+    length_loss = length_price * expected_len / max_latent_len
+    policy_metrics: dict[str, torch.Tensor] = {
+        "policy_ce_advantage": valid_len.new_zeros(()),
+        "policy_advantage_std": valid_len.new_zeros(()),
+        "policy_log_prob": valid_len.new_zeros(()),
+    }
     if policy_active:
-        length_loss = policy_length_loss(
+        policy_loss, policy_metrics = policy_ce_loss(
             stop_prob,
             valid_hard,
-            soft_len,
-            sample_ce,
+            sample_token_ce,
             max_latent_len,
-            length_price,
         )
     else:
-        length_loss = length_price * expected_len / max_latent_len
+        policy_loss = valid_len.new_zeros(())
 
     reg_loss, variance, covariance, norm = regularizer(z, valid_hard)
     reg_var_loss = regularizer.variance_weight * variance
@@ -184,14 +214,10 @@ def compute_losses(
     prior_mse_loss = prior_mse_weight * prior_mse
     prior_stop_loss = prior_stop_weight * prior_stop
 
-    total_loss = token_loss + length_loss + reg_loss + prior_loss
+    total_loss = token_loss + policy_loss + length_loss + reg_loss + prior_loss
     length_cost = length_price * expected_len.detach() / max_latent_len
-    # 保留标量张量，避免每个 micro-batch 触发多次 GPU→CPU 同步；只在记录处转 float
-    policy_loss = (
-        length_loss.detach() if policy_active else length_loss.new_zeros(())
-    )
     reward_mean = -(
-        sample_ce.detach().mean()
+        sample_token_ce.detach().mean()
         + length_price * valid_len.mean() / max_latent_len
     )
     metrics: dict[str, float | torch.Tensor] = {
@@ -202,7 +228,7 @@ def compute_losses(
         "eos_loss": eos_loss.detach(),
         "length_loss": length_loss.detach(),
         "length_cost": length_cost,
-        "policy_loss": policy_loss,
+        "policy_loss": policy_loss.detach(),
         "reward": reward_mean,
         "price": float(length_price),
         "reg_loss": reg_loss.detach(),
@@ -221,5 +247,6 @@ def compute_losses(
         "expected_len": expected_len.detach(),
         "stop_prob": stop_prob.detach().mean(),
         "total_loss": total_loss.detach(),
+        **policy_metrics,
     }
     return total_loss, metrics

@@ -13,26 +13,8 @@ class TranslatorTrainingMixin(LLM_ModelBase):
     max_data_len: int
     last_loss_metrics: dict[str, float | torch.Tensor]
     last_train_metrics: dict[str, float | torch.Tensor]
-    ce_ema: float | None
-    ce_ema_beta: float
-    ce_target: float
-    price_lr: float
     length_price: float
-    length_price_min: float
-    length_price_max: float
     eos_id: int
-
-    def _update_length_price(self, ce: float) -> None:
-        """按 EMA 后的重建误差反馈长度价格：CE 高于目标时降价、允许更长。"""
-        if self.ce_ema is None:
-            self.ce_ema = ce
-        else:
-            self.ce_ema = self.ce_ema_beta * self.ce_ema + (1.0 - self.ce_ema_beta) * ce
-        delta = self.price_lr * (self.ce_target - self.ce_ema)
-        self.length_price = min(
-            self.length_price_max,
-            max(self.length_price_min, self.length_price + delta),
-        )
 
     @torch.no_grad()
     def estimate_loss(
@@ -140,7 +122,4 @@ class TranslatorTrainingMixin(LLM_ModelBase):
             name: (total / accum_steps).to(torch.float32)
             for name, total in metric_totals.items()
         }
-        ce = self.last_train_metrics["token_loss"]
-        assert isinstance(ce, torch.Tensor)
-        self._update_length_price(float(ce))
         self.iter_n += 1

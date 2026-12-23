@@ -30,12 +30,7 @@ class LLMTranslatorModel(TranslatorTrainingMixin):
         max_latent_len: int,
         max_data_len: int,
         stop_threshold: float = 0.5,
-        length_price_init: float = 0.0,
-        ce_target: float = 2.5,
-        price_lr: float = 0.01,
-        length_price_min: float = 0.0,
-        length_price_max: float = 2.0,
-        ce_ema_beta: float = 0.9,
+        length_price: float = 0.5,
         latent_variance_weight: float = 0.1,
         latent_covariance_weight: float = 0.01,
         latent_norm_weight: float = 0.0,
@@ -56,10 +51,7 @@ class LLMTranslatorModel(TranslatorTrainingMixin):
             max_latent_len=max_latent_len,
             max_data_len=max_data_len,
             stop_threshold=stop_threshold,
-            length_price_min=length_price_min,
-            length_price_max=length_price_max,
-            price_lr=price_lr,
-            ce_ema_beta=ce_ema_beta,
+            length_price=length_price,
             eos_weight=eos_weight,
             prior_n_layer=prior_n_layer,
             prior_mse_weight=prior_mse_weight,
@@ -70,17 +62,11 @@ class LLMTranslatorModel(TranslatorTrainingMixin):
         self.max_latent_len: int = max_latent_len
         self.max_data_len: int = max_data_len
         self.stop_threshold: float = stop_threshold
-        self.length_price: float = length_price_init
-        self.ce_target: float = ce_target
-        self.price_lr: float = price_lr
-        self.length_price_min: float = length_price_min
-        self.length_price_max: float = length_price_max
-        self.ce_ema_beta: float = ce_ema_beta
+        self.length_price: float = length_price
         self.eos_weight: float = eos_weight
         self.prior_mse_weight: float = prior_mse_weight
         self.prior_stop_weight: float = prior_stop_weight
         self.sample_stop: bool = sample_stop
-        self.ce_ema: float | None = None
         self.pad_id: int = vocab_map.stoi[vocab_map.pad_token]
         self.eos_id: int = vocab_map.stoi[vocab_map.eos_token]
         self.last_loss_metrics: dict[str, float | torch.Tensor] = {}
@@ -144,10 +130,7 @@ class LLMTranslatorModel(TranslatorTrainingMixin):
         max_latent_len: int,
         max_data_len: int,
         stop_threshold: float,
-        length_price_min: float,
-        length_price_max: float,
-        price_lr: float,
-        ce_ema_beta: float,
+        length_price: float,
         eos_weight: float,
         prior_n_layer: int,
         prior_mse_weight: float,
@@ -159,10 +142,8 @@ class LLMTranslatorModel(TranslatorTrainingMixin):
             raise ValueError("max_latent_len 必须大于 0，max_data_len 必须大于 1")
         if not 0.0 < stop_threshold < 1.0:
             raise ValueError("stop_threshold 必须在 0 与 1 之间")
-        if length_price_min < 0.0 or length_price_max < length_price_min:
-            raise ValueError("length_price 范围必须非负且 min <= max")
-        if price_lr < 0.0 or ce_ema_beta < 0.0 or ce_ema_beta >= 1.0:
-            raise ValueError("price_lr 不能为负，ce_ema_beta 必须在 [0, 1) 内")
+        if length_price < 0.0:
+            raise ValueError("length_price 不能为负")
         if prior_n_layer < 1:
             raise ValueError("prior_n_layer 必须大于 0")
         if prior_mse_weight < 0.0 or prior_stop_weight < 0.0 or eos_weight < 0.0:
