@@ -18,7 +18,7 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument(
         "--prompt",
-        default="换作平时，八寻会等男人醒来后再郑重道歉，但目前时间紧迫",
+        required=True,
         help="待重建的输入文本",
     )
     parser.add_argument(
@@ -36,8 +36,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--out",
         type=Path,
-        default=PROJECT_ROOT / "reconstruction.txt",
-        help="输出文件路径，相对路径按项目根解析",
+        default=None,
+        help="输出文件路径，相对路径按项目根解析；不指定则打印到标准输出",
     )
     return parser.parse_args()
 
@@ -74,7 +74,10 @@ def main() -> None:
             temperature=args.temperature,
         )[0].tolist()
     output = character_mapper.decode(reconstructed)
-    resolve(args.out).write_text(output, encoding="utf-8")
+    if args.out is None:
+        print(output)
+    else:
+        resolve(args.out).write_text(output, encoding="utf-8")
 
 
 if __name__ == "__main__":
