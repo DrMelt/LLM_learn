@@ -174,31 +174,41 @@ class LLMTranslatorModel(TranslatorTrainingMixin):
     def _length_gates(
         self, stop_logits: torch.Tensor, sample: bool = False
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        """返回前缀保留门、期望保留个数与停止概率。第一个位置始终保留。
+        """返回前缀保留门、期望保留个数与按位置对齐的 stop-after 概率。
 
-        训练且 ``sample=True`` 时把停止视为概率动作：逐位置按
-        ``keep ~ Bernoulli(1 - stop_prob)`` 采样并取前缀乘积作为硬门；
-        未采样（如 ``sample_stop=False`` 训练）时按阈值前缀门并用逐位置
-        straight-through 保留 CE 梯度；评估时用确定性阈值截断。
-        期望保留个数始终按前缀软概率求和，作为策略期望长度。
+        ``stop_logits[:, t]`` 表示保留 ``z_t`` 之后的停止概率
+        ``h_t = P(K=t+1 | z_{<t+1})``；位置 0 始终保留，因此对齐后的
+        ``stop_prob[:, t]``（``t >= 1``）对应 ``h_{t-1}``，即是否在保留
+        ``z_{t-1}`` 后、生成 ``z_t`` 前停止。最大长度 ``L`` 作为 survival 事件。
+
+        前缀存活软概率为 ``soft_prefix = cumprod(1 - stop_prob)``，
+        期望保留个数 ``soft_len = soft_prefix.sum(dim=1)``。
+        训练时采用硬前缀前向、软前缀反向的 straight-through 门控：
+        ``gate = hard_prefix + soft_prefix - soft_prefix.detach()``，
+        使重建 CE 与长度项都能沿前缀累计概率更新停止 logits。
+        ``sample=True`` 时硬前缀由逐位置 Bernoulli 保留动作采样，否则按
+        ``stop_threshold`` 确定性截断；评估阶段直接使用硬前缀。
         """
-        stop_prob = torch.sigmoid(stop_logits)
-        first = torch.zeros_like(stop_prob[:, :1])
-        stop_prob = torch.cat([first, stop_prob[:, 1:]], dim=1)
+        hazard = torch.sigmoid(stop_logits)
+        first = torch.zeros_like(hazard[:, :1])
+        # stop-after: stop_logits[:, t] 是保留 z_t 后的 hazard，右移一位
+        # 到是否保留 z_{t+1} 的决策位置；h_{L-1} 不使用（K=L 为 survival）。
+        stop_prob = torch.cat([first, hazard[:, :-1]], dim=1)
 
         keep_prob = 1.0 - stop_prob
-        soft_len = torch.cumprod(keep_prob, dim=1).sum(dim=1)
+        soft_prefix = torch.cumprod(keep_prob, dim=1)
+        soft_len = soft_prefix.sum(dim=1)
         if sample and torch.is_grad_enabled():
             keep_actions = (torch.rand_like(keep_prob) < keep_prob).to(keep_prob.dtype)
-            gate = torch.cumprod(keep_actions, dim=1)
+            hard_prefix = torch.cumprod(keep_actions, dim=1)
         else:
             keep_hard = (stop_prob < self.stop_threshold).to(keep_prob.dtype)
-            hard = torch.cumprod(keep_hard, dim=1)
-            if torch.is_grad_enabled():
-                # 不采样时保留逐位置 straight-through，让 CE 仍能调整停止概率
-                gate = hard - keep_prob.detach() + keep_prob
-            else:
-                gate = hard
+            hard_prefix = torch.cumprod(keep_hard, dim=1)
+        if torch.is_grad_enabled():
+            # 硬前向保持训练/推理一致，软反向传播前缀累计乘积的梯度
+            gate = hard_prefix + (soft_prefix - soft_prefix.detach())
+        else:
+            gate = hard_prefix
         return gate, soft_len, stop_prob
 
     def _run_encoder(
@@ -269,7 +279,8 @@ class LLMTranslatorModel(TranslatorTrainingMixin):
         )
         latent_hidden = self._run_decoder(memory_x, latent_queries, None, source_bias)
         z = self.latent_norm(self.latent_proj(latent_hidden))
-        # 停止头输出作为策略动作概率；采样门不可导，策略梯度经 log_prob 回传
+        # 停止头输出 stop-after hazard：读取 z_t 后决定是否继续保留 z_{t+1}；
+        # 门控采用硬前向/软反向的 straight-through，重建 CE 与长度项均可微
         stop_logits = self.stop_head(z).squeeze(-1)
         gate, soft_len, stop_prob = self._length_gates(
             stop_logits, sample=self.training and self.sample_stop
@@ -277,8 +288,8 @@ class LLMTranslatorModel(TranslatorTrainingMixin):
         valid_hard = gate > 0.5
 
         # 注意力掩码用硬前缀门屏蔽 encoder 内部对无效位置的访问；门控只乘在
-        # encoder 输出上，前向把无效位置记忆清零，反向时 CE 对 gate 的梯度是
-        # <dCE/dmemory_t, raw_memory_t>，即使位置当前被关闭也能重新打开。
+        # encoder 输出上，前向把无效位置记忆清零，反向经 straight-through
+        # 将 CE 梯度传回 soft_prefix / stop_prob。
         memory_z = self._efficient_memory(z, valid_hard, gate)
         return memory_z, valid_hard, soft_len, stop_prob, z
 
@@ -345,7 +356,6 @@ class LLMTranslatorModel(TranslatorTrainingMixin):
         if targets is None:
             return logits, None
 
-        policy_active = self.training and self.sample_stop and torch.is_grad_enabled()
         total, self.last_loss_metrics = compute_losses(
             logits=logits,
             targets=targets,
@@ -362,7 +372,6 @@ class LLMTranslatorModel(TranslatorTrainingMixin):
             length_price=self.length_price,
             prior_mse_weight=self.prior_mse_weight,
             prior_stop_weight=self.prior_stop_weight,
-            policy_active=policy_active,
         )
         return logits, total
 

@@ -86,6 +86,8 @@ class EfficientPrior(nn.Module):
             x = block(x, attn_mask=bias)
 
         pred_z = self.output(x)
+        # position 0 只看 start，不参与 hazard；position j >= 1 看到 z_{0:j-1}，
+        # 对应 stop-after hazard h_{j-1}（j = L-1 为 K = L-1 的停止事件）。
         stop_logits = self.stop_head(x).squeeze(-1)
         return pred_z, stop_logits
 
@@ -96,12 +98,17 @@ class EfficientPrior(nn.Module):
         max_latent_len: int | None = None,
         stop_threshold: float = 0.5,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        """从先验生成高效向量序列，返回向量与有效 mask。
+        """从先验按 stop-after hazard 语义生成高效向量序列与有效 mask。
 
-        使用 KV cache 增量解码，每步只计算新位置。
+        使用 KV cache 增量解码，每步只计算新位置。``z_0`` 无条件生成并保留；
+        在位置 ``t >= 1``，模型输入 ``z_{t-1}`` 并读出 hazard ``h_{t-1}``，
+        决定是否在保留 ``z_{t-1}`` 后停止（长度 ``t``）；未停止则继续生成
+        ``z_t``。达到 ``limit`` 仍未停止视为 survival，长度取 ``limit``。
         """
         limit = self.max_latent_len if max_latent_len is None else max_latent_len
         limit = min(limit, self.max_latent_len)
+        if limit < 1:
+            raise ValueError("max_latent_len 必须大于 0")
         device = self.start_embedding.device
 
         token = self.start_embedding.view(1, 1, -1).expand(batch_size, 1, -1)
@@ -119,13 +126,17 @@ class EfficientPrior(nn.Module):
             for index, block in enumerate(blocks):
                 x, layer_kvs[index] = block.forward_step(x, layer_kvs[index])
             pred = self.output(x[:, 0])
-            stop_prob = torch.sigmoid(self.stop_head(x[:, 0]).squeeze(-1))
+
+            if t > 0:
+                stop_prob = torch.sigmoid(self.stop_head(x[:, 0]).squeeze(-1))
+                newly_stopped = (~finished) & (stop_prob >= stop_threshold)
+                # 保留 z_0..z_{t-1} 共 t 个向量后停止
+                lengths[newly_stopped] = t
+                finished = finished | newly_stopped
+                if bool(finished.all()):
+                    break
+
             generated.append(pred)
-            newly_stopped = (~finished) & (stop_prob >= stop_threshold)
-            lengths[newly_stopped] = t + 1
-            finished = finished | newly_stopped
-            if bool(finished.all()):
-                break
             token = pred.view(batch_size, 1, -1)
 
         z = torch.stack(generated, dim=1)

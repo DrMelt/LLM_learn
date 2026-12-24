@@ -25,7 +25,7 @@ def masked_token_ce(
     返回 ``(token_loss, sample_token_ce, content_ce, eos_ce, content_loss, eos_loss)``：
     - ``token_loss``: 加权 token CE 总损失
     - ``sample_token_ce``: 逐样本加权平均 CE（含 EOS 权重，按该样本有效 token 数归一化），
-      与 ``token_loss`` 口径一致，供长度策略奖励使用
+      与 ``token_loss`` 口径一致，供诊断指标使用
     - ``content_ce``: 内容 token 的未加权平均 CE
     - ``eos_ce``: EOS token 的未加权平均 CE
     - ``content_loss``: 内容部分对 ``token_loss`` 的贡献
@@ -63,69 +63,43 @@ def masked_token_ce(
     return token_loss, sample_token_ce, token_loss, zero, token_loss, zero
 
 
-def last_position_bce(
+def stop_after_hazard_bce(
     stop_logits: torch.Tensor,
     valid_mask: torch.Tensor,
-) -> torch.Tensor:
-    """只对最后一个有效位置的停止动作计算 BCE，其余位置按 mask 屏蔽。"""
-    lengths = valid_mask.sum(dim=1)
-    last_idx = (lengths - 1).clamp_min(0)
-    target = torch.zeros_like(stop_logits)
-    target.scatter_(1, last_idx.unsqueeze(1), 1.0)
-    all_loss = F.binary_cross_entropy_with_logits(stop_logits, target, reduction="none")
-    return (all_loss * valid_mask.to(torch.float32)).sum() / valid_mask.sum().clamp_min(
-        1
-    )
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """按 stop-after hazard 语义计算逐样本 NLL（batch 平均）与准确率。
 
-
-def _normalize_advantage(advantage: torch.Tensor) -> torch.Tensor:
-    """batch 内零均值、单位标准差标准化，降低策略梯度方差。"""
-    if advantage.shape[0] < 2:
-        return advantage
-    mean = advantage.mean()
-    std = advantage.std(unbiased=False)
-    return (advantage - mean) / std.clamp_min(1e-8)
-
-
-def policy_ce_loss(
-    stop_prob: torch.Tensor,
-    valid_hard: torch.Tensor,
-    sample_token_ce: torch.Tensor,
-    max_latent_len: int,
-) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
-    """REINFORCE 策略损失：用 CE 优势优化离散停止前缀的采样动作。
-
-    长度约束由可微的 ``soft_len`` 直接提供，因此此函数只处理 CE 优势：
-    - CE 使用 leave-one-out batch 均值作为 baseline；
-    - batch 内 advantage 做标准化（样本数 > 1 时）。
+    ``stop_logits[:, j]``（``j >= 1``）表示在已保留 ``z_{0:j-1}`` 后停止的
+    logit，即 hazard ``h_{j-1} = P(K=j | K>=j, z_{0:j-1})``；位置 0 不参与。
+    样本有效长度 ``K < L`` 时在索引 ``K`` 处为正样本、``1..K-1`` 为负样本；
+    ``K = L`` 时 ``1..L-1`` 全为负样本（survival）。返回的损失是每个样本
+    有效 hazard 位置 BCE 之和再对 batch 取平均。
     """
-    keep_prob = (1.0 - stop_prob).clamp_min(1e-6)
-    log_keep = torch.log(keep_prob)
-    log_stop = torch.log(stop_prob.clamp_min(1e-6))
-    log_prob = (log_keep * valid_hard.to(torch.float32)).sum(dim=1)
-    lengths = valid_hard.sum(dim=1)
-    stopped = lengths < max_latent_len
-    # 停止动作发生在最后一个保留位置之后（长度 1 对应索引 1）
-    stop_idx = lengths.clamp_max(max_latent_len - 1)
-    log_stop_at = log_stop.gather(1, stop_idx.unsqueeze(1)).squeeze(1)
-    log_prob = log_prob + torch.where(
-        stopped, log_stop_at, torch.zeros_like(log_stop_at)
-    )
+    batch_size, length = stop_logits.shape
+    if batch_size == 0 or length <= 1:
+        zero = stop_logits.new_zeros(())
+        return zero, zero
 
-    sample_ce = sample_token_ce.detach()
-    if sample_ce.shape[0] > 1:
-        ce_baseline = (sample_ce.sum() - sample_ce) / (sample_ce.shape[0] - 1)
-    else:
-        ce_baseline = sample_ce.mean()
-    ce_advantage = -(sample_ce - ce_baseline)
-    advantage = _normalize_advantage(ce_advantage)
-    loss = -(advantage * log_prob).mean()
-    info: dict[str, torch.Tensor] = {
-        "policy_ce_advantage": ce_advantage.mean().detach(),
-        "policy_advantage_std": ce_advantage.std(unbiased=False).detach(),
-        "policy_log_prob": log_prob.mean().detach(),
-    }
-    return loss, info
+    lengths = valid_mask.sum(dim=1).clamp(max=length)
+    positions = torch.arange(length, device=stop_logits.device).unsqueeze(0)
+    max_pos = lengths.clamp_max(length - 1).unsqueeze(1)
+    eligible = (positions >= 1) & (positions <= max_pos)
+
+    target = torch.zeros_like(stop_logits)
+    stop_idx = lengths.clamp_max(length - 1).unsqueeze(1)
+    stopped = (lengths < length).to(stop_logits.dtype).unsqueeze(1)
+    target.scatter_(1, stop_idx, stopped)
+
+    all_loss = F.binary_cross_entropy_with_logits(stop_logits, target, reduction="none")
+    sample_nll = (all_loss * eligible.to(all_loss.dtype)).sum(dim=1)
+    loss = sample_nll.mean()
+
+    predicted_stop = stop_logits >= 0
+    correct = (
+        (predicted_stop == target.bool()) & eligible
+    ).sum().to(stop_logits.dtype)
+    accuracy = correct / eligible.sum().clamp_min(1).to(stop_logits.dtype)
+    return loss, accuracy
 
 
 def prior_losses(
@@ -135,10 +109,10 @@ def prior_losses(
     mse_weight: float,
     stop_weight: float,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """计算高效向量先验的下一向量 MSE 与停止 BCE 加权总损失。"""
+    """计算高效向量先验的下一向量 MSE 与 stop-after hazard NLL 加权总损失。"""
     pred_z, prior_stop_logits = prior(z, valid_hard)
     prior_mse = F.mse_loss(pred_z[valid_hard], z[valid_hard])
-    prior_stop = last_position_bce(prior_stop_logits, valid_hard)
+    prior_stop, _ = stop_after_hazard_bce(prior_stop_logits, valid_hard)
     total = mse_weight * prior_mse + stop_weight * prior_stop
     return total, prior_mse, prior_stop
 
@@ -160,9 +134,8 @@ def compute_losses(
     length_price: float,
     prior_mse_weight: float,
     prior_stop_weight: float,
-    policy_active: bool,
 ) -> tuple[torch.Tensor, dict[str, float | torch.Tensor]]:
-    """汇总重建、长度策略、向量正则与先验损失，并返回完整日志指标。
+    """汇总重建、可微长度、向量正则与先验损失，并返回完整日志指标。
 
     指标命名约定：
     - 带 ``_loss`` 后缀的是加权后参与 ``total_loss`` 的贡献项；
@@ -188,21 +161,8 @@ def compute_losses(
 
     expected_len = soft_len.mean()
     valid_len = valid_hard.sum(dim=1).to(torch.float32)
+    # 期望长度对每个位置的停止概率可微，直接作为长度成本
     length_loss = length_price * expected_len / max_latent_len
-    policy_metrics: dict[str, torch.Tensor] = {
-        "policy_ce_advantage": valid_len.new_zeros(()),
-        "policy_advantage_std": valid_len.new_zeros(()),
-        "policy_log_prob": valid_len.new_zeros(()),
-    }
-    if policy_active:
-        policy_loss, policy_metrics = policy_ce_loss(
-            stop_prob,
-            valid_hard,
-            sample_token_ce,
-            max_latent_len,
-        )
-    else:
-        policy_loss = valid_len.new_zeros(())
 
     reg_loss, variance, covariance, norm = regularizer(z, valid_hard)
     reg_var_loss = regularizer.variance_weight * variance
@@ -214,8 +174,8 @@ def compute_losses(
     prior_mse_loss = prior_mse_weight * prior_mse
     prior_stop_loss = prior_stop_weight * prior_stop
 
-    total_loss = token_loss + policy_loss + length_loss + reg_loss + prior_loss
-    length_cost = length_price * expected_len.detach() / max_latent_len
+    total_loss = token_loss + length_loss + reg_loss + prior_loss
+    length_cost = length_loss.detach()
     reward_mean = -(
         sample_token_ce.detach().mean()
         + length_price * valid_len.mean() / max_latent_len
@@ -228,7 +188,6 @@ def compute_losses(
         "eos_loss": eos_loss.detach(),
         "length_loss": length_loss.detach(),
         "length_cost": length_cost,
-        "policy_loss": policy_loss.detach(),
         "reward": reward_mean,
         "price": float(length_price),
         "reg_loss": reg_loss.detach(),
@@ -247,6 +206,5 @@ def compute_losses(
         "expected_len": expected_len.detach(),
         "stop_prob": stop_prob.detach().mean(),
         "total_loss": total_loss.detach(),
-        **policy_metrics,
     }
     return total_loss, metrics

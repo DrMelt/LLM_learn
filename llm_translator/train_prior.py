@@ -10,6 +10,7 @@ from shared.device import DEVICE
 from shared.paths import DATA_BUFFER, PROJECT_ROOT
 
 from .llm_translator import LLMTranslatorModel
+from .losses import stop_after_hazard_bce
 from .prior import EfficientPrior
 
 
@@ -183,23 +184,8 @@ def prior_loss(
         return zero, zero, zero, zero
 
     mse = F.mse_loss(pred_z[valid], z[valid])
-    lengths = valid.sum(dim=1)
-    last_idx = (lengths - 1).clamp_min(0)
-    stop_target = torch.zeros_like(stop_logits)
-    stop_target.scatter_(1, last_idx.unsqueeze(1), 1.0)
-    stop_all = F.binary_cross_entropy_with_logits(
-        stop_logits, stop_target, reduction="none"
-    )
-    stop_loss = (
-        stop_all * valid.to(torch.float32)
-    ).sum() / valid_count.to(torch.float32)
+    stop_loss, stop_accuracy = stop_after_hazard_bce(stop_logits, valid)
     total = mse_weight * mse + stop_weight * stop_loss
-
-    predicted_stop = stop_logits >= 0
-    stop_correct = (
-        (predicted_stop == stop_target.bool()) & valid
-    ).sum().to(torch.float32)
-    stop_accuracy = stop_correct / valid_count.to(torch.float32)
     return total, mse, stop_loss, stop_accuracy
 
 
