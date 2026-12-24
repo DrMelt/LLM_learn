@@ -216,6 +216,16 @@ class TrainEnv:
                 f"\t token {token_loss:.4f} eos_ce {eos_ce:.4f} length {length_loss:.4f} "
                 f"reg {reg_loss:.4f} prior {prior_loss:.4f}"
             )
+            grad_total = train_metrics.get("grad_norm_total")
+            if grad_total is not None:
+                shares = ", ".join(
+                    f"{name[:-5]} {float(train_metrics.get(f'grad_{name[:-5]}_share', 0.0)):+.2f}"
+                    for name in ("token_loss", "length_loss", "reg_loss", "prior_loss")
+                )
+                print(
+                    f"\t grad_norm {float(grad_total):.3f} pre_clip {float(train_metrics.get('grad_norm_pre_clip', 0.0)):.3f} "
+                    f"| share {shares}"
+                )
 
     def model_summary(self, input_size: tuple[int, ...], depth: int = 3) -> None:
         """打印模型摘要信息"""

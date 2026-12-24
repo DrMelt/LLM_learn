@@ -95,9 +95,7 @@ def stop_after_hazard_bce(
     loss = sample_nll.mean()
 
     predicted_stop = stop_logits >= 0
-    correct = (
-        (predicted_stop == target.bool()) & eligible
-    ).sum().to(stop_logits.dtype)
+    correct = ((predicted_stop == target.bool()) & eligible).sum().to(stop_logits.dtype)
     accuracy = correct / eligible.sum().clamp_min(1).to(stop_logits.dtype)
     return loss, accuracy
 
@@ -134,13 +132,17 @@ def compute_losses(
     length_price: float,
     prior_mse_weight: float,
     prior_stop_weight: float,
-) -> tuple[torch.Tensor, dict[str, float | torch.Tensor]]:
-    """汇总重建、可微长度、向量正则与先验损失，并返回完整日志指标。
+) -> tuple[torch.Tensor, dict[str, float | torch.Tensor], dict[str, torch.Tensor]]:
+    """汇总重建、可微长度、向量正则与先验损失，并返回完整日志指标与可微分项。
 
     指标命名约定：
     - 带 ``_loss`` 后缀的是加权后参与 ``total_loss`` 的贡献项；
     - 不带后缀的原始统计量（``content_ce``、``eos_ce``、``var``、``cov``、
       ``norm``、``prior_mse``、``prior_stop``）未乘权重，仅用于诊断。
+
+    第三个返回值 ``loss_terms`` 是未 detach 的四大分项（``token_loss``、
+    ``length_loss``、``reg_loss``、``prior_loss``），它们之和即 ``total_loss``，
+    供训练步按分项统计梯度贡献。
     """
     human_valid = targets != pad_id
     (
@@ -207,4 +209,10 @@ def compute_losses(
         "stop_prob": stop_prob.detach().mean(),
         "total_loss": total_loss.detach(),
     }
-    return total_loss, metrics
+    loss_terms: dict[str, torch.Tensor] = {
+        "token_loss": token_loss,
+        "length_loss": length_loss,
+        "reg_loss": reg_loss,
+        "prior_loss": prior_loss,
+    }
+    return total_loss, metrics, loss_terms

@@ -114,9 +114,7 @@ class EfficientPrior(nn.Module):
         token = self.start_embedding.view(1, 1, -1).expand(batch_size, 1, -1)
         pos_embs = self.position_embedding(torch.arange(limit, device=device))
         blocks = cast(list[module.Block], list(self.blocks))
-        layer_kvs: list[tuple[torch.Tensor, torch.Tensor] | None] = [
-            None
-        ] * len(blocks)
+        layer_kvs: list[tuple[torch.Tensor, torch.Tensor] | None] = [None] * len(blocks)
         generated: list[torch.Tensor] = []
         finished = torch.zeros(batch_size, dtype=torch.bool, device=device)
         lengths = torch.zeros(batch_size, dtype=torch.long, device=device)

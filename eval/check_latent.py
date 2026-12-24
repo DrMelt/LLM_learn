@@ -82,8 +82,8 @@ def main() -> None:
             1e-12
         )
         off_diagonal = (
-            covariance - torch.diag_embed(covariance.diagonal())
-        ).pow(2).mean()
+            (covariance - torch.diag_embed(covariance.diagonal())).pow(2).mean()
+        )
         valid_ratio = valid_hard.to(torch.float32).mean(dim=0)
 
     print(

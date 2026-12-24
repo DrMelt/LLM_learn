@@ -74,6 +74,7 @@ class LLMTranslatorModel(TranslatorTrainingMixin):
         self.pad_id: int = vocab_map.stoi[vocab_map.pad_token]
         self.eos_id: int = vocab_map.stoi[vocab_map.eos_token]
         self.last_loss_metrics: dict[str, float | torch.Tensor] = {}
+        self.last_loss_terms: dict[str, torch.Tensor] = {}
         self.last_train_metrics: dict[str, float | torch.Tensor] = {}
 
         self.human_embedding: nn.Embedding = nn.Embedding(
@@ -309,8 +310,10 @@ class LLMTranslatorModel(TranslatorTrainingMixin):
         B = prefix_tokens.shape[0]
         prefix_len = prefix_tokens.shape[1]
         start = (
-            self.start_embedding + self.human_target_position.weight[0]
-        ).view(1, 1, -1).expand(B, 1, -1)
+            (self.start_embedding + self.human_target_position.weight[0])
+            .view(1, 1, -1)
+            .expand(B, 1, -1)
+        )
         if prefix_len == 0:
             return start
 
@@ -368,7 +371,7 @@ class LLMTranslatorModel(TranslatorTrainingMixin):
         if targets is None:
             return logits, None
 
-        total, self.last_loss_metrics = compute_losses(
+        total, self.last_loss_metrics, self.last_loss_terms = compute_losses(
             logits=logits,
             targets=targets,
             stop_prob=stop_prob,
@@ -406,24 +409,20 @@ class LLMTranslatorModel(TranslatorTrainingMixin):
         batch_size = memory_z.shape[0]
         device = memory_z.device
         steps = min(steps, self.max_data_len)
-        decoder_blocks = cast(
-            list[module.Block_Decoder], list(self.decoder_blocks)
+        decoder_blocks = cast(list[module.Block_Decoder], list(self.decoder_blocks))
+        cross_kvs = [block.cross_sa.project_kv(memory_z) for block in decoder_blocks]
+        self_kvs: list[tuple[torch.Tensor, torch.Tensor] | None] = [None] * len(
+            decoder_blocks
         )
-        cross_kvs = [
-            block.cross_sa.project_kv(memory_z) for block in decoder_blocks
-        ]
-        self_kvs: list[tuple[torch.Tensor, torch.Tensor] | None] = [
-            None
-        ] * len(decoder_blocks)
         valid_buf = torch.ones((batch_size, steps), dtype=torch.bool, device=device)
 
-        def step_outputs(
-            t: int, prev_token: torch.Tensor | None
-        ) -> torch.Tensor:
+        def step_outputs(t: int, prev_token: torch.Tensor | None) -> torch.Tensor:
             if prev_token is None:
                 query = (
-                    self.start_embedding + self.human_target_position.weight[0]
-                ).view(1, 1, -1).expand(batch_size, 1, -1)
+                    (self.start_embedding + self.human_target_position.weight[0])
+                    .view(1, 1, -1)
+                    .expand(batch_size, 1, -1)
+                )
             else:
                 is_eos = prev_token == self.eos_id
                 is_pad = prev_token == self.pad_id

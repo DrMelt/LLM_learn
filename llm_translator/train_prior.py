@@ -74,9 +74,7 @@ def make_source_batch(
         if entry.size(0) >= block_size:
             span = entry[-block_size:]
         else:
-            pad = torch.full(
-                (block_size - entry.size(0),), pad_id, dtype=entry.dtype
-            )
+            pad = torch.full((block_size - entry.size(0),), pad_id, dtype=entry.dtype)
             span = torch.cat([pad, entry])
         rows.append(span)
     return torch.stack(rows).long()
@@ -130,9 +128,7 @@ def load_cache(path: Path) -> tuple[torch.Tensor, torch.Tensor, dict]:
     return payload["z"], payload["valid"], payload["config"]
 
 
-def cache_matches(
-    codec: LLMTranslatorModel, config: dict, codec_id: str
-) -> bool:
+def cache_matches(codec: LLMTranslatorModel, config: dict, codec_id: str) -> bool:
     return (
         config.get("latent_dim") == codec.latent_dim
         and config.get("max_latent_len") == codec.max_latent_len
@@ -164,9 +160,7 @@ def ensure_cache(
     data = load_data_tensors(data_path)
     if max_entries > 0:
         data = data[:max_entries]
-    build_cache(
-        codec, data, cache_path, batch_size, codec.pad_id, codec_id
-    )
+    build_cache(codec, data, cache_path, batch_size, codec.pad_id, codec_id)
     z, valid, _ = load_cache(cache_path)
     return z, valid
 

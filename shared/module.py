@@ -190,9 +190,7 @@ class Head_A2B_Lite(nn.Module):
         return out
 
 
-def _split_heads(
-    t: torch.Tensor, num_heads: int, head_size: int
-) -> torch.Tensor:
+def _split_heads(t: torch.Tensor, num_heads: int, head_size: int) -> torch.Tensor:
     B, T, _ = t.shape
     return t.view(B, T, num_heads, head_size).transpose(1, 2)
 

@@ -12,9 +12,95 @@ class TranslatorTrainingMixin(LLM_ModelBase):
     pad_id: int
     max_data_len: int
     last_loss_metrics: dict[str, float | torch.Tensor]
+    last_loss_terms: dict[str, torch.Tensor]
     last_train_metrics: dict[str, float | torch.Tensor]
     length_price: float
     eos_id: int
+    # 大于 0 时每隔该步数在 train_step 中额外统计梯度贡献；0 表示关闭
+    grad_log_interval: int = 0
+
+    @staticmethod
+    def _flatten_term_grads(
+        loss_terms: dict[str, torch.Tensor],
+        named_params: list[tuple[str, torch.nn.Parameter]],
+        scale: float,
+        totals: dict[str, torch.Tensor],
+    ) -> None:
+        """对可微分损失分项分别求梯度，展开成扁平向量并累加到 ``totals``。
+
+        ``scale`` 与 ``loss / accum_steps`` 的反向权重一致，因此各分项梯度
+        之和等于累积后的总梯度。需要调用方保证反向图尚未释放。
+        """
+        params = [param for _, param in named_params]
+        grad_params = [param for param in params if param.requires_grad]
+        for name, term in loss_terms.items():
+            grad_map: dict[int, torch.Tensor | None] = {}
+            if term.requires_grad:
+                grads = torch.autograd.grad(
+                    term * scale,
+                    grad_params,
+                    retain_graph=True,
+                    allow_unused=True,
+                )
+                grad_map = {id(param): grad for param, grad in zip(grad_params, grads)}
+            flat = torch.cat(
+                [
+                    (
+                        grad.reshape(-1)
+                        if (grad := grad_map.get(id(param))) is not None
+                        else torch.zeros_like(param).reshape(-1)
+                    )
+                    for param in params
+                ]
+            ).detach()
+            if name in totals:
+                totals[name] = totals[name] + flat
+            else:
+                totals[name] = flat
+
+    @staticmethod
+    def _grad_group_name(name: str) -> str:
+        """把参数名映射到模块组，用于分模块统计梯度范数。"""
+        if name.startswith("encoder_blocks."):
+            return "encoder"
+        if name.startswith("decoder_blocks."):
+            return "decoder"
+        if name.startswith("prior."):
+            return "prior"
+        if name.startswith(("latent_", "efficient_", "stop_head")):
+            return "latent"
+        return "human"
+
+    def _collect_grad_metrics(
+        self,
+        named_params: list[tuple[str, torch.nn.Parameter]],
+        term_totals: dict[str, torch.Tensor],
+    ) -> dict[str, float]:
+        """在裁剪前统计分项梯度范数、与总梯度的余弦/投影占比及分模块梯度范数。"""
+        metrics: dict[str, float] = {}
+        total = sum(term_totals.values())
+        total_sq = float(total.dot(total))
+        total_norm = max(total_sq, 0.0) ** 0.5
+        metrics["grad_norm_total"] = total_norm
+        for term_name, vector in term_totals.items():
+            stem = term_name.removesuffix("_loss")
+            norm = float(vector.norm())
+            dot = float(vector.dot(total))
+            metrics[f"grad_{stem}_norm"] = norm
+            metrics[f"grad_{stem}_cos"] = dot / max(norm * total_norm, 1e-12)
+            metrics[f"grad_{stem}_share"] = dot / max(total_sq, 1e-12)
+
+        group_sq: dict[str, float] = {}
+        for name, param in named_params:
+            if param.grad is None:
+                continue
+            group = self._grad_group_name(name)
+            group_sq[group] = group_sq.get(group, 0.0) + float(
+                param.grad.detach().pow(2).sum()
+            )
+        for group in ("human", "encoder", "decoder", "latent", "prior"):
+            metrics[f"grad_group_{group}_norm"] = group_sq.get(group, 0.0) ** 0.5
+        return metrics
 
     @torch.no_grad()
     def estimate_loss(
@@ -69,9 +155,7 @@ class TranslatorTrainingMixin(LLM_ModelBase):
                     metric_totals[name] = metric_totals[name] + metric
             out[split] = losses.mean()
             for name, total in metric_totals.items():
-                out[f"{split}/{name}"] = (total / max(eval_iters, 1)).to(
-                    torch.float32
-                )
+                out[f"{split}/{name}"] = (total / max(eval_iters, 1)).to(torch.float32)
         self.train()
         return out
 
@@ -84,8 +168,17 @@ class TranslatorTrainingMixin(LLM_ModelBase):
         scheduler: torch.optim.lr_scheduler.LRScheduler,
         accum_steps: int = 1,
     ) -> None:
-        """随机采样自编码片段，累积 ``accum_steps`` 个 micro-batch 后更新参数。"""
+        """随机采样自编码片段，累积 ``accum_steps`` 个 micro-batch 后更新参数。
+
+        ``grad_log_interval > 0`` 且本步（更新后的 ``iter_n``）是其倍数时，
+        额外按损失分项与模块组统计梯度贡献，写入 ``last_train_metrics``。
+        """
         optimizer.zero_grad(set_to_none=True)
+        named_params = list(self.named_parameters())
+        collect_grads = self.grad_log_interval > 0 and (
+            (self.iter_n + 1) % self.grad_log_interval == 0
+        )
+        term_grad_totals: dict[str, torch.Tensor] = {}
         metric_totals: dict[str, torch.Tensor] = {}
         for _ in range(accum_steps):
             data_sample_len = random.randint(
@@ -113,8 +206,22 @@ class TranslatorTrainingMixin(LLM_ModelBase):
                         (), dtype=torch.float64, device=loss.device
                     )
                 metric_totals[name] = metric_totals[name] + metric
+            if collect_grads:
+                # 必须在 backward 释放计算图前逐项求梯度
+                self._flatten_term_grads(
+                    self.last_loss_terms,
+                    named_params,
+                    scale=1.0 / accum_steps,
+                    totals=term_grad_totals,
+                )
             (loss / accum_steps).backward()
-        torch.nn.utils.clip_grad_norm_(self.parameters(), max_norm=2.0)
+        grad_metrics: dict[str, float] = {}
+        if collect_grads:
+            grad_metrics = self._collect_grad_metrics(named_params, term_grad_totals)
+        pre_clip_norm = torch.nn.utils.clip_grad_norm_(self.parameters(), max_norm=2.0)
+        if collect_grads:
+            grad_metrics["grad_norm_pre_clip"] = float(pre_clip_norm)
+        self.last_loss_terms = {}
         optimizer.step()
         scheduler.step()
         assert metric_totals
@@ -122,4 +229,5 @@ class TranslatorTrainingMixin(LLM_ModelBase):
             name: (total / accum_steps).to(torch.float32)
             for name, total in metric_totals.items()
         }
+        self.last_train_metrics.update(grad_metrics)
         self.iter_n += 1

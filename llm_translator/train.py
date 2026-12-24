@@ -44,6 +44,12 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument("--warmup-iters", type=int, default=None, help="学习率预热步数")
     parser.add_argument(
+        "--grad-log-interval",
+        type=int,
+        default=None,
+        help="梯度贡献统计间隔，0 表示关闭（默认与 eval_interval 对齐）",
+    )
+    parser.add_argument(
         "--model-dir", type=Path, default=None, help="模型保存/加载目录"
     )
     args = parser.parse_args()
@@ -59,6 +65,7 @@ def parse_args() -> argparse.Namespace:
         "data_limit": 0,
         "save_iters": 1000,
         "warmup_iters": 4096,
+        "grad_log_interval": 100,
     }
     quick_defaults = {
         "max_steps": 20,
@@ -71,6 +78,7 @@ def parse_args() -> argparse.Namespace:
         "data_limit": 2000,
         "save_iters": 0,
         "warmup_iters": 20,
+        "grad_log_interval": 5,
     }
     defaults = quick_defaults if args.quick else normal_defaults
     for key, value in defaults.items():
@@ -81,6 +89,8 @@ def parse_args() -> argparse.Namespace:
         parser.error("--max-data-len 必须在 2 到 256 之间")
     if args.max_steps < 0 or args.data_limit < 0 or args.warmup_iters < 1:
         parser.error("--max-steps、--data-limit 不能为负，--warmup-iters 必须大于 0")
+    if args.grad_log_interval < 0:
+        parser.error("--grad-log-interval 不能为负")
 
     if args.model_dir is None:
         dir_name = "model_quick" if args.quick else "model"
@@ -137,6 +147,8 @@ def train() -> None:
         train_env.set_model(model)
     else:
         train_env.load_latest_model(save_dir=model_dir)
+    assert train_env.model is not None
+    train_env.model.grad_log_interval = args.grad_log_interval
     train_env.model_summary(input_size=(1, args.max_data_len))
 
     train_env.setup_optimizers(
@@ -161,7 +173,8 @@ def train() -> None:
         f"训练配置: batch_size={args.batch_size}, accum_steps={args.accum_steps}, "
         f"max_data_len={args.max_data_len}, max_steps={args.max_steps}, "
         f"eval_interval={args.eval_interval}, data_limit={args.data_limit}, "
-        f"save_iters={args.save_iters}, warmup_iters={args.warmup_iters}"
+        f"save_iters={args.save_iters}, warmup_iters={args.warmup_iters}, "
+        f"grad_log_interval={args.grad_log_interval}"
     )
 
     train_env.train_loop(
