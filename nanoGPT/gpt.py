@@ -8,13 +8,14 @@ from torch.utils.tensorboard import SummaryWriter
 
 from preprocess.reader import iter_file_texts
 from shared.data import CharacterMapper, get_batch
+from shared.model_base import LLM_ModelBase
 from shared.module import *
 from shared.paths import PROJECT_ROOT
 
 device = "cuda" if torch.cuda.is_available() else "cpu"
 
 
-class GPTLanguageModel(nn.Module):
+class GPTLanguageModel(LLM_ModelBase):
     def __init__(
         self,
         vocab_map: CharacterMapper,
@@ -23,7 +24,7 @@ class GPTLanguageModel(nn.Module):
         n_layer: int,
         block_size: int,
     ):
-        super().__init__()
+        super().__init__(vocab_map=vocab_map, out_nums=block_size)
         self.block_size: int = block_size
         self.mapper: CharacterMapper = vocab_map
         # each token directly reads off the logits for the next token from a lookup table
@@ -71,7 +72,12 @@ class GPTLanguageModel(nn.Module):
 
         return logits, loss
 
-    def generate(self, idx: torch.Tensor, max_new_tokens: int) -> torch.Tensor:
+    def _target_offset_func(self, block_size: int) -> int:
+        return 1
+
+    def generate(
+        self, idx: torch.Tensor, max_new_tokens: int, temperature: float = 1.0
+    ) -> torch.Tensor:
         # idx is (B, T) array of indices in the current context
         for _ in range(max_new_tokens):
             # crop idx to the last block_size tokens
@@ -81,7 +87,7 @@ class GPTLanguageModel(nn.Module):
             # focus only on the last time step
             logits = logits[:, -1, :]  # becomes (B, C)
             # apply softmax to get probabilities
-            probs = F.softmax(logits, dim=-1)  # (B, C)
+            probs = F.softmax(logits / temperature, dim=-1)  # (B, C)
             # sample from the distribution
             idx_next = torch.multinomial(probs, num_samples=1)  # (B, 1)
             # append sampled index to the running sequence
@@ -149,7 +155,6 @@ if __name__ == "__main__":
                     eval_iters=eval_iters,
                     train_data=train_data,
                     val_data=val_data,
-                    target_offset_func=lambda x: 1,
                 )
 
                 print(

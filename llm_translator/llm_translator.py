@@ -384,7 +384,7 @@ class LLMTranslatorModel(TranslatorTrainingMixin):
             eos_id=self.eos_id,
             eos_weight=self.eos_weight,
             max_latent_len=self.max_latent_len,
-            length_price=self.length_price,
+            length_price=self._effective_length_price(),
             prior_mse_weight=self.prior_mse_weight,
             prior_stop_weight=self.prior_stop_weight,
         )

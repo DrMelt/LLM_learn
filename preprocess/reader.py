@@ -14,7 +14,9 @@ def read_epub_content(book: epub.EpubBook) -> str:
     """提取 epub 中所有 item 的纯文本，item 之间以换行分隔。"""
     content = ""
     for item in book.get_items():
-        if item.get_type() == ebooklib.ITEM_DOCUMENT:
+        if item.get_type() == ebooklib.ITEM_DOCUMENT and isinstance(
+            item, epub.EpubHtml
+        ):
             try:
                 # 使用 BeautifulSoup 解析 HTML 内容
                 soup = BeautifulSoup(item.get_body_content(), "html.parser")

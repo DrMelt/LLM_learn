@@ -18,6 +18,15 @@ class TranslatorTrainingMixin(LLM_ModelBase):
     eos_id: int
     # 大于 0 时每隔该步数在 train_step 中额外统计梯度贡献；0 表示关闭
     grad_log_interval: int = 0
+    # 大于 0 时训练阶段长度价格从 0 线性升到 length_price 的步数；0 表示直接使用目标价格
+    length_price_warmup_iters: int = 0
+
+    def _effective_length_price(self) -> float:
+        """当前训练步使用的长度价格：线性预热，评估时始终使用目标价格。"""
+        if self.length_price_warmup_iters <= 0 or not self.training:
+            return self.length_price
+        progress = min(1.0, self.iter_n / self.length_price_warmup_iters)
+        return self.length_price * progress
 
     @staticmethod
     def _flatten_term_grads(
@@ -78,7 +87,13 @@ class TranslatorTrainingMixin(LLM_ModelBase):
     ) -> dict[str, float]:
         """在裁剪前统计分项梯度范数、与总梯度的余弦/投影占比及分模块梯度范数。"""
         metrics: dict[str, float] = {}
-        total = sum(term_totals.values())
+        term_vectors = list(term_totals.values())
+        if term_vectors:
+            total = term_vectors[0]
+            for vector in term_vectors[1:]:
+                total = total + vector
+        else:
+            total = torch.zeros(0)
         total_sq = float(total.dot(total))
         total_norm = max(total_sq, 0.0) ** 0.5
         metrics["grad_norm_total"] = total_norm
