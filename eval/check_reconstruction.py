@@ -49,6 +49,7 @@ def main() -> None:
         not hasattr(model, "encoder_blocks")
         or hasattr(model, "direction_embedding")
         or not hasattr(model, "eos_id")
+        or not hasattr(model, "latent_dim")
     ):
         raise RuntimeError("checkpoint 与当前结构不兼容，请重新训练")
 

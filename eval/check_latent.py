@@ -46,6 +46,7 @@ def main() -> None:
         not hasattr(model, "encoder_blocks")
         or hasattr(model, "direction_embedding")
         or not hasattr(model, "eos_id")
+        or not hasattr(model, "latent_dim")
     ):
         raise RuntimeError("checkpoint 与当前结构不兼容，请重新训练")
 
@@ -90,8 +91,8 @@ def main() -> None:
         f"batch {args.batch_size}"
     )
     print(
-        f"词表: {len(mapper.chars)}, 向量维度: {model.n_embd}, "
-        f"最大高效长度: {model.max_latent_len}"
+        f"词表: {len(mapper.chars)}, 语言嵌入维度: {model.n_embd}, "
+        f"潜向量维度: {model.latent_dim}, 最大高效长度: {model.max_latent_len}"
     )
     print(
         f"有效长度: 均值 {float(lengths.mean()):.2f}, "
@@ -99,7 +100,7 @@ def main() -> None:
     )
     print(f"停止概率均值: {float(stop_prob.mean()):.4f}")
     print(f"协方差非对角平方均值: {float(off_diagonal):.4f}")
-    print(f"有效维度: {float(effective_dim):.2f} / {model.n_embd}")
+    print(f"有效维度: {float(effective_dim):.2f} / {model.latent_dim}")
     print(
         f"各维标准差 均值 {float(std.mean()):.4f} "
         f"最小 {float(std.min()):.4f} 最大 {float(std.max()):.4f}"

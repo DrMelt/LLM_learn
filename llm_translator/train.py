@@ -55,7 +55,7 @@ def parse_args() -> argparse.Namespace:
         "eval_interval": 100,
         "eval_iters": 10,
         "eval_batch_size": 8,
-        "max_data_len": 128,
+        "max_data_len": 256,
         "data_limit": 0,
         "save_iters": 1000,
         "warmup_iters": 4096,
@@ -77,8 +77,8 @@ def parse_args() -> argparse.Namespace:
         if getattr(args, key) is None:
             setattr(args, key, value)
 
-    if args.max_data_len < 2 or args.max_data_len > 128:
-        parser.error("--max-data-len 必须在 2 到 128 之间")
+    if args.max_data_len < 2 or args.max_data_len > 256:
+        parser.error("--max-data-len 必须在 2 到 256 之间")
     if args.max_steps < 0 or args.data_limit < 0 or args.warmup_iters < 1:
         parser.error("--max-steps、--data-limit 不能为负，--warmup-iters 必须大于 0")
 
@@ -115,12 +115,13 @@ def train() -> None:
             character_mapper: CharacterMapper = pickle.load(f)
         model = LLMTranslatorModel(
             character_mapper,
-            n_embd=192,
+            n_embd=64,
+            latent_dim=128,
             head_nums=4,
             n_layer_encode=2,
             n_layer_decode=4,
             max_latent_len=64,
-            max_data_len=128,
+            max_data_len=256,
             stop_threshold=0.5,
             length_price=0.5,
             latent_variance_weight=0.1,

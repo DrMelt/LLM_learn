@@ -18,12 +18,14 @@ class LLMTranslatorModel(TranslatorTrainingMixin):
 
     方向由输入模态、查询模态、位置表和固定输出头表达；高效头服务第一阶段，
     自然语言头服务第二阶段；先验与解码器共享编码器学习到的高效向量。
+    人类语言嵌入与共享主干使用 ``n_embd`` 维度，高效向量使用 ``latent_dim`` 维度。
     """
 
     def __init__(
         self,
         vocab_map: CharacterMapper,
         n_embd: int,
+        latent_dim: int,
         head_nums: int,
         n_layer_encode: int,
         n_layer_decode: int,
@@ -47,6 +49,7 @@ class LLMTranslatorModel(TranslatorTrainingMixin):
         )
         self._validate_config(
             n_embd=n_embd,
+            latent_dim=latent_dim,
             head_nums=head_nums,
             max_latent_len=max_latent_len,
             max_data_len=max_data_len,
@@ -59,6 +62,7 @@ class LLMTranslatorModel(TranslatorTrainingMixin):
         )
 
         self.n_embd: int = n_embd
+        self.latent_dim: int = latent_dim
         self.max_latent_len: int = max_latent_len
         self.max_data_len: int = max_data_len
         self.stop_threshold: float = stop_threshold
@@ -77,11 +81,13 @@ class LLMTranslatorModel(TranslatorTrainingMixin):
         )
         self.human_source_position: nn.Embedding = nn.Embedding(max_data_len, n_embd)
         self.human_target_position: nn.Embedding = nn.Embedding(max_data_len, n_embd)
-        self.efficient_position: nn.Embedding = nn.Embedding(max_latent_len, n_embd)
-        self.efficient_norm: nn.LayerNorm = nn.LayerNorm(n_embd)
-        self.latent_proj: nn.Linear = nn.Linear(n_embd, n_embd, bias=False)
-        self.latent_norm: nn.LayerNorm = nn.LayerNorm(n_embd)
-        self.stop_head: nn.Linear = nn.Linear(n_embd, 1)
+        self.efficient_position: nn.Embedding = nn.Embedding(max_latent_len, latent_dim)
+        self.efficient_norm: nn.LayerNorm = nn.LayerNorm(latent_dim)
+        self.efficient_to_human: nn.Linear = nn.Linear(latent_dim, n_embd, bias=False)
+        self.latent_proj: nn.Linear = nn.Linear(n_embd, latent_dim, bias=False)
+        self.latent_norm: nn.LayerNorm = nn.LayerNorm(latent_dim)
+        self.latent_query_proj: nn.Linear = nn.Linear(latent_dim, n_embd, bias=False)
+        self.stop_head: nn.Linear = nn.Linear(latent_dim, 1)
         self.human_unembed: nn.Linear = nn.Linear(
             n_embd, vocab_map.max_vocab_size, bias=False
         )
@@ -116,7 +122,7 @@ class LLMTranslatorModel(TranslatorTrainingMixin):
         # 采样停止动作时让初始期望长度接近全长，再由重建奖励与长度价格决定收缩
         nn.init.constant_(self.stop_head.bias, -5.0)
         self.prior: EfficientPrior = EfficientPrior(
-            n_embd=n_embd,
+            n_embd=latent_dim,
             head_nums=head_nums,
             n_layer=prior_n_layer,
             max_latent_len=max_latent_len,
@@ -126,6 +132,7 @@ class LLMTranslatorModel(TranslatorTrainingMixin):
     def _validate_config(
         *,
         n_embd: int,
+        latent_dim: int,
         head_nums: int,
         max_latent_len: int,
         max_data_len: int,
@@ -138,6 +145,8 @@ class LLMTranslatorModel(TranslatorTrainingMixin):
     ) -> None:
         if n_embd % head_nums != 0:
             raise ValueError("n_embd 必须能被 head_nums 整除")
+        if latent_dim % head_nums != 0:
+            raise ValueError("latent_dim 必须能被 head_nums 整除")
         if max_latent_len < 1 or max_data_len < 2:
             raise ValueError("max_latent_len 必须大于 0，max_data_len 必须大于 1")
         if not 0.0 < stop_threshold < 1.0:
@@ -243,9 +252,10 @@ class LLMTranslatorModel(TranslatorTrainingMixin):
         """把高效向量编码为供人类解码器交叉注意的记忆，无效位置清零。"""
         stop_bias = self._mask_bias(valid_mask)
         positions = torch.arange(z.shape[1], device=z.device)
-        efficient_emb = self.efficient_norm(z) + self.efficient_position(
-            positions
-        ).unsqueeze(0).expand(z.shape[0], -1, -1)
+        efficient_emb = self.efficient_to_human(
+            self.efficient_norm(z)
+            + self.efficient_position(positions).unsqueeze(0).expand(z.shape[0], -1, -1)
+        )
         raw_memory = self._run_encoder(efficient_emb, stop_bias)
         weight = valid_mask.to(z.dtype) if gate is None else gate
         return weight.unsqueeze(-1) * raw_memory
@@ -275,7 +285,9 @@ class LLMTranslatorModel(TranslatorTrainingMixin):
 
         latent_positions = torch.arange(self.max_latent_len, device=idx.device)
         latent_queries = (
-            self.efficient_position(latent_positions).unsqueeze(0).expand(B, -1, -1)
+            self.latent_query_proj(self.efficient_position(latent_positions))
+            .unsqueeze(0)
+            .expand(B, -1, -1)
         )
         latent_hidden = self._run_decoder(memory_x, latent_queries, None, source_bias)
         z = self.latent_norm(self.latent_proj(latent_hidden))

@@ -60,6 +60,7 @@ def load_codec(path: Path) -> LLMTranslatorModel:
         not hasattr(model, "encoder_blocks")
         or hasattr(model, "direction_embedding")
         or not hasattr(model, "eos_id")
+        or not hasattr(model, "latent_dim")
     ):
         raise RuntimeError("checkpoint 与当前结构不兼容，请重新训练")
     return model
@@ -93,7 +94,7 @@ def build_cache(
     num_entries = len(data)
     # 预分配输出，避免 list 收集后再 cat 造成的峰值内存翻倍
     z_tensor = torch.empty(
-        (num_entries, codec.max_latent_len, codec.n_embd), dtype=torch.float16
+        (num_entries, codec.max_latent_len, codec.latent_dim), dtype=torch.float16
     )
     mask_tensor = torch.empty((num_entries, codec.max_latent_len), dtype=torch.bool)
 
@@ -108,7 +109,7 @@ def build_cache(
             if start % (batch_size * 20) == 0:
                 print(f"缓存进度 {end} / {num_entries}")
     config = {
-        "n_embd": codec.n_embd,
+        "latent_dim": codec.latent_dim,
         "max_latent_len": codec.max_latent_len,
         "pad_id": pad_id,
         "block_size": block_size,
@@ -133,7 +134,7 @@ def cache_matches(
     codec: LLMTranslatorModel, config: dict, codec_id: str
 ) -> bool:
     return (
-        config.get("n_embd") == codec.n_embd
+        config.get("latent_dim") == codec.latent_dim
         and config.get("max_latent_len") == codec.max_latent_len
         and config.get("pad_id") == codec.pad_id
         and config.get("block_size") == codec.max_data_len - 1
@@ -250,7 +251,7 @@ def train_prior(args: argparse.Namespace) -> None:
     )
 
     prior = EfficientPrior(
-        n_embd=codec.n_embd,
+        n_embd=codec.latent_dim,
         head_nums=args.head_nums,
         n_layer=args.n_layer,
         max_latent_len=codec.max_latent_len,
