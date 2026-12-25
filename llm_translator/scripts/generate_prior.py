@@ -6,7 +6,7 @@ import torch
 from shared.device import DEVICE
 from shared.paths import PROJECT_ROOT
 
-from .llm_translator import LLMTranslatorModel
+from .. import LLMTranslatorModel
 
 
 def parse_args() -> argparse.Namespace:

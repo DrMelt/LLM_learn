@@ -6,11 +6,10 @@ from torch import nn
 from shared import module
 from shared.data import CharacterMapper
 
-from .decoder import decode_autoregressive
-from .losses import compute_losses
+from ..decoder import decode_autoregressive
+from ..training import TranslatorTrainingMixin, compute_losses
 from .prior import EfficientPrior
 from .regularizer import EfficientVectorRegularizer
-from .training import TranslatorTrainingMixin
 
 
 class LLMTranslatorModel(TranslatorTrainingMixin):
@@ -41,7 +40,6 @@ class LLMTranslatorModel(TranslatorTrainingMixin):
         prior_n_layer: int = 4,
         prior_mse_weight: float = 0.1,
         prior_stop_weight: float = 0.1,
-        sample_stop: bool = True,
     ):
         super().__init__(
             vocab_map=vocab_map,
@@ -70,7 +68,6 @@ class LLMTranslatorModel(TranslatorTrainingMixin):
         self.eos_weight: float = eos_weight
         self.prior_mse_weight: float = prior_mse_weight
         self.prior_stop_weight: float = prior_stop_weight
-        self.sample_stop: bool = sample_stop
         self.pad_id: int = vocab_map.stoi[vocab_map.pad_token]
         self.eos_id: int = vocab_map.stoi[vocab_map.eos_token]
         self.last_loss_metrics: dict[str, float | torch.Tensor] = {}
@@ -96,7 +93,7 @@ class LLMTranslatorModel(TranslatorTrainingMixin):
 
         self.encoder_blocks: nn.ModuleList = nn.ModuleList(
             [
-                module.Block_Self(
+                module.BidirectionalAttentionBlock(
                     n_embd=n_embd,
                     n_head=head_nums,
                     head_size=n_embd // head_nums,
@@ -106,7 +103,7 @@ class LLMTranslatorModel(TranslatorTrainingMixin):
         )
         self.decoder_blocks: nn.ModuleList = nn.ModuleList(
             [
-                module.Block_Decoder(n_embd=n_embd, n_head=head_nums)
+                module.DecoderBlock(n_embd=n_embd, n_head=head_nums)
                 for _ in range(n_layer_decode)
             ]
         )
@@ -120,7 +117,8 @@ class LLMTranslatorModel(TranslatorTrainingMixin):
         self.apply(self._init_weights)
         nn.init.normal_(self.start_embedding, mean=0.0, std=0.02)
         self.human_unembed.weight = self.human_embedding.weight
-        # 采样停止动作时让初始期望长度接近全长，再由重建奖励与长度价格决定收缩
+        # 初始停止概率很低，使 soft_prefix 接近 1、高效前缀接近全长，
+        # 再由重建 CE 与长度价格决定收缩
         nn.init.constant_(self.stop_head.bias, -5.0)
         self.prior: EfficientPrior = EfficientPrior(
             n_embd=latent_dim,
@@ -172,75 +170,26 @@ class LLMTranslatorModel(TranslatorTrainingMixin):
             if module.bias is not None:
                 torch.nn.init.zeros_(module.bias)
 
-    @staticmethod
-    def _mask_bias(valid: torch.Tensor, neg: float = -1e4) -> torch.Tensor:
-        """把有效位置掩码转成 SDPA 的加性偏置。"""
-        if valid.dtype != torch.bool:
-            return (1.0 - valid.to(torch.float32)).unsqueeze(1).unsqueeze(1) * neg
-        bias = torch.zeros(valid.shape, dtype=torch.float32, device=valid.device)
-        bias.masked_fill_(~valid, neg)
-        return bias.unsqueeze(1).unsqueeze(1)
-
-    def _length_gates(
-        self, stop_logits: torch.Tensor, sample: bool = False
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        """返回前缀保留门、期望保留个数与按位置对齐的 stop-after 概率。
-
-        ``stop_logits[:, t]`` 表示保留 ``z_t`` 之后的停止概率
-        ``h_t = P(K=t+1 | z_{<t+1})``；位置 0 始终保留，因此对齐后的
-        ``stop_prob[:, t]``（``t >= 1``）对应 ``h_{t-1}``，即是否在保留
-        ``z_{t-1}`` 后、生成 ``z_t`` 前停止。最大长度 ``L`` 作为 survival 事件。
-
-        前缀存活软概率为 ``soft_prefix = cumprod(1 - stop_prob)``，
-        期望保留个数 ``soft_len = soft_prefix.sum(dim=1)``。
-        训练时采用硬前缀前向、软前缀反向的 straight-through 门控：
-        ``gate = hard_prefix + soft_prefix - soft_prefix.detach()``，
-        使重建 CE 与长度项都能沿前缀累计概率更新停止 logits。
-        ``sample=True`` 时硬前缀由逐位置 Bernoulli 保留动作采样，否则按
-        ``stop_threshold`` 确定性截断；评估阶段直接使用硬前缀。
-        """
-        hazard = torch.sigmoid(stop_logits)
-        first = torch.zeros_like(hazard[:, :1])
-        # stop-after: stop_logits[:, t] 是保留 z_t 后的 hazard，右移一位
-        # 到是否保留 z_{t+1} 的决策位置；h_{L-1} 不使用（K=L 为 survival）。
-        stop_prob = torch.cat([first, hazard[:, :-1]], dim=1)
-
-        keep_prob = 1.0 - stop_prob
-        soft_prefix = torch.cumprod(keep_prob, dim=1)
-        soft_len = soft_prefix.sum(dim=1)
-        if sample and torch.is_grad_enabled():
-            keep_actions = (torch.rand_like(keep_prob) < keep_prob).to(keep_prob.dtype)
-            hard_prefix = torch.cumprod(keep_actions, dim=1)
-        else:
-            keep_hard = (stop_prob < self.stop_threshold).to(keep_prob.dtype)
-            hard_prefix = torch.cumprod(keep_hard, dim=1)
-        if torch.is_grad_enabled():
-            # 硬前向保持训练/推理一致，软反向传播前缀累计乘积的梯度
-            gate = hard_prefix + (soft_prefix - soft_prefix.detach())
-        else:
-            gate = hard_prefix
-        return gate, soft_len, stop_prob
-
     def _run_encoder(
-        self, x: torch.Tensor, attn_mask: torch.Tensor | None
+        self, x: torch.Tensor, key_mask: torch.Tensor | None
     ) -> torch.Tensor:
         for block in self.encoder_blocks:
-            x = block(x, attn_mask=attn_mask)
+            x = block(x, key_mask=key_mask)
         return x
 
     def _run_decoder(
         self,
         memory: torch.Tensor,
         queries: torch.Tensor,
-        self_attn_mask: torch.Tensor | None,
-        cross_attn_mask: torch.Tensor | None,
+        self_key_mask: torch.Tensor | None,
+        cross_key_mask: torch.Tensor | None,
     ) -> torch.Tensor:
         for block in self.decoder_blocks:
             queries = block(
                 memory,
                 queries,
-                self_attn_mask=self_attn_mask,
-                cross_attn_mask=cross_attn_mask,
+                self_key_mask=self_key_mask,
+                cross_key_mask=cross_key_mask,
             )
         return queries
 
@@ -248,18 +197,20 @@ class LLMTranslatorModel(TranslatorTrainingMixin):
         self,
         z: torch.Tensor,
         valid_mask: torch.Tensor,
-        gate: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        """把高效向量编码为供人类解码器交叉注意的记忆，无效位置清零。"""
-        stop_bias = self._mask_bias(valid_mask)
+        """把高效向量编码为供人类解码器交叉注意的记忆。
+
+        ``valid_mask`` 原样交给注意力块：布尔掩码按硬屏蔽处理，浮点存活概率
+        由注意力内部转为 ``log(p)`` 加性偏置，使注意力权重与位置存活概率
+        成正比。编码输出再按同一掩码加权，无效位置记忆清零。
+        """
         positions = torch.arange(z.shape[1], device=z.device)
         efficient_emb = self.efficient_to_human(
             self.efficient_norm(z)
             + self.efficient_position(positions).unsqueeze(0).expand(z.shape[0], -1, -1)
         )
-        raw_memory = self._run_encoder(efficient_emb, stop_bias)
-        weight = valid_mask.to(z.dtype) if gate is None else gate
-        return weight.unsqueeze(-1) * raw_memory
+        raw_memory = self._run_encoder(efficient_emb, key_mask=valid_mask)
+        return valid_mask.to(raw_memory.dtype).unsqueeze(-1) * raw_memory
 
     def _efficient_source(
         self, idx: torch.Tensor, has_padding: bool = True
@@ -269,20 +220,24 @@ class LLMTranslatorModel(TranslatorTrainingMixin):
         torch.Tensor,
         torch.Tensor,
         torch.Tensor,
+        torch.Tensor,
     ]:
         """第一段生成高效向量，第二段源编码后返回记忆与停止掩码。
 
         ``has_padding=False`` 时输入不含 PAD，跳过源掩码以走 SDPA 无掩码快速路径。
+        高效向量的保留概率不采样、不按阈值硬截断：``soft_prefix`` 作为概率
+        掩码直接传入注意力块，由注意力内部转为加性 ``log`` 偏置；返回的
+        ``soft_prefix`` 同时供人类解码器交叉注意力使用。
         """
         B, T = idx.shape
         if T > self.max_data_len:
             raise ValueError("输入长度超过 max_data_len")
-        source_bias = self._mask_bias(idx != self.pad_id) if has_padding else None
+        source_mask = (idx != self.pad_id) if has_padding else None
         positions = torch.arange(T, device=idx.device)
         human_emb = self.human_embedding(idx) + self.human_source_position(
             positions
         ).unsqueeze(0)
-        memory_x = self._run_encoder(human_emb, source_bias)
+        memory_x = self._run_encoder(human_emb, key_mask=source_mask)
 
         latent_positions = torch.arange(self.max_latent_len, device=idx.device)
         latent_queries = (
@@ -290,21 +245,24 @@ class LLMTranslatorModel(TranslatorTrainingMixin):
             .unsqueeze(0)
             .expand(B, -1, -1)
         )
-        latent_hidden = self._run_decoder(memory_x, latent_queries, None, source_bias)
+        latent_hidden = self._run_decoder(
+            memory_x,
+            latent_queries,
+            self_key_mask=None,
+            cross_key_mask=source_mask,
+        )
         z = self.latent_norm(self.latent_proj(latent_hidden))
         # 停止头输出 stop-after hazard：读取 z_t 后决定是否继续保留 z_{t+1}；
-        # 门控采用硬前向/软反向的 straight-through，重建 CE 与长度项均可微
+        # soft_prefix 直接作为软注意力权重参与前向，梯度从 CE 与长度项回传
         stop_logits = self.stop_head(z).squeeze(-1)
-        gate, soft_len, stop_prob = self._length_gates(
-            stop_logits, sample=self.training and self.sample_stop
+        soft_prefix, _log_prefix, soft_len, stop_prob = module.hazard_prefix(
+            stop_logits
         )
-        valid_hard = gate > 0.5
+        # 仅用于正则化与评估统计的确定性前缀，不参与前向注意力门控
+        valid_hard = soft_prefix > self.stop_threshold
 
-        # 注意力掩码用硬前缀门屏蔽 encoder 内部对无效位置的访问；门控只乘在
-        # encoder 输出上，前向把无效位置记忆清零，反向经 straight-through
-        # 将 CE 梯度传回 soft_prefix / stop_prob。
-        memory_z = self._efficient_memory(z, valid_hard, gate)
-        return memory_z, valid_hard, soft_len, stop_prob, z
+        memory_z = self._efficient_memory(z, soft_prefix)
+        return memory_z, soft_prefix, valid_hard, soft_len, stop_prob, z
 
     def _human_queries(self, prefix_tokens: torch.Tensor) -> torch.Tensor:
         B = prefix_tokens.shape[0]
@@ -328,6 +286,7 @@ class LLMTranslatorModel(TranslatorTrainingMixin):
         memory_z: torch.Tensor,
         prefix_tokens: torch.Tensor,
         has_padding: bool = True,
+        cross_key_mask: torch.Tensor | None = None,
     ) -> torch.Tensor:
         B = prefix_tokens.shape[0]
         queries = self._human_queries(prefix_tokens)
@@ -336,19 +295,26 @@ class LLMTranslatorModel(TranslatorTrainingMixin):
             first_valid = torch.ones(
                 (B, 1), dtype=torch.bool, device=prefix_tokens.device
             )
-            query_valid = torch.cat([first_valid, prefix_valid], dim=1)
-            self_bias = self._mask_bias(query_valid)
+            self_mask = torch.cat([first_valid, prefix_valid], dim=1)
         else:
-            self_bias = None
-        return self._run_decoder(memory_z, queries, self_bias, None)
+            self_mask = None
+        return self._run_decoder(
+            memory_z,
+            queries,
+            self_key_mask=self_mask,
+            cross_key_mask=cross_key_mask,
+        )
 
     def _human_outputs(
         self,
         memory_z: torch.Tensor,
         prefix_tokens: torch.Tensor,
         has_padding: bool = True,
+        cross_key_mask: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        hidden = self._human_hidden(memory_z, prefix_tokens, has_padding)
+        hidden = self._human_hidden(
+            memory_z, prefix_tokens, has_padding, cross_key_mask
+        )
         return self.human_unembed(hidden)
 
     def _target_offset_func(self, block_size: int) -> int:
@@ -361,13 +327,18 @@ class LLMTranslatorModel(TranslatorTrainingMixin):
         targets: torch.Tensor | None = None,
         has_padding: bool = True,
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
-        memory_z, valid_hard, soft_len, stop_prob, z = self._efficient_source(
-            idx, has_padding
+        memory_z, cross_mask, valid_hard, soft_len, stop_prob, z = (
+            self._efficient_source(idx, has_padding)
         )
         if targets is not None and targets.shape[1] > self.max_data_len:
             raise ValueError("目标长度超过 max_data_len")
         target_ids = idx if targets is None else targets
-        logits = self._human_outputs(memory_z, target_ids[:, :-1], has_padding)
+        logits = self._human_outputs(
+            memory_z,
+            target_ids[:, :-1],
+            has_padding,
+            cross_key_mask=cross_mask,
+        )
         if targets is None:
             return logits, None
 
@@ -395,7 +366,7 @@ class LLMTranslatorModel(TranslatorTrainingMixin):
         self, idx: torch.Tensor, has_padding: bool = True
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """返回高效向量、停止概率与有效位置 mask，供评估使用。"""
-        _, valid_hard, _, stop_prob, z = self._efficient_source(idx, has_padding)
+        _, _, valid_hard, _, stop_prob, z = self._efficient_source(idx, has_padding)
         return z, stop_prob, valid_hard
 
     def _decode_generated(
@@ -404,13 +375,17 @@ class LLMTranslatorModel(TranslatorTrainingMixin):
         steps: int,
         temperature: float,
         stop_on_eos: bool = True,
+        cross_key_mask: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """带 KV cache 的逐位置解码，逐步只计算当前新位置。"""
         batch_size = memory_z.shape[0]
         device = memory_z.device
         steps = min(steps, self.max_data_len)
-        decoder_blocks = cast(list[module.Block_Decoder], list(self.decoder_blocks))
-        cross_kvs = [block.cross_sa.project_kv(memory_z) for block in decoder_blocks]
+        decoder_blocks = cast(list[module.DecoderBlock], list(self.decoder_blocks))
+        cross_kvs = [
+            block.cross_attention.project_key_value(memory_z)
+            for block in decoder_blocks
+        ]
         self_kvs: list[tuple[torch.Tensor, torch.Tensor] | None] = [None] * len(
             decoder_blocks
         )
@@ -431,14 +406,15 @@ class LLMTranslatorModel(TranslatorTrainingMixin):
                     self.human_embedding(prev_token[:, 0])
                     + self.human_target_position.weight[t]
                 ).unsqueeze(1)
-            self_bias = self._mask_bias(valid_buf[:, : t + 1])
+            self_mask = valid_buf[:, : t + 1]
             hidden = query
             for index, block in enumerate(decoder_blocks):
                 hidden, self_kvs[index] = block.forward_step(
                     hidden,
                     self_kvs[index],
                     cross_kvs[index],
-                    self_attn_mask=self_bias,
+                    self_key_mask=self_mask,
+                    cross_key_mask=cross_key_mask,
                 )
             return self.human_unembed(hidden).squeeze(1)
 
@@ -475,6 +451,7 @@ class LLMTranslatorModel(TranslatorTrainingMixin):
             steps=steps,
             temperature=temperature,
             stop_on_eos=stop_on_eos,
+            cross_key_mask=valid_mask,
         )
 
     @torch.no_grad()
@@ -482,8 +459,13 @@ class LLMTranslatorModel(TranslatorTrainingMixin):
         self, idx: torch.Tensor, targets: torch.Tensor, has_padding: bool = True
     ) -> tuple[torch.Tensor, float, float]:
         """评估用一次前向返回 logits 与 EOS 指标，避免重复编码。"""
-        memory_z, _, _, _, _ = self._efficient_source(idx, has_padding)
-        logits = self._human_outputs(memory_z, targets[:, :-1], has_padding)
+        memory_z, cross_mask, _, _, _, _ = self._efficient_source(idx, has_padding)
+        logits = self._human_outputs(
+            memory_z,
+            targets[:, :-1],
+            has_padding,
+            cross_key_mask=cross_mask,
+        )
         valid = targets != self.pad_id
         target_eos = targets == self.eos_id
         predicted_eos = logits.argmax(dim=-1) == self.eos_id
@@ -502,7 +484,7 @@ class LLMTranslatorModel(TranslatorTrainingMixin):
     ) -> torch.Tensor:
         max_content_len = self.max_data_len - 1
         idx = idx[:, -max_content_len:]
-        memory_z, _, _, _, _ = self._efficient_source(idx)
+        memory_z, cross_mask, _, _, _, _ = self._efficient_source(idx)
         T = idx.shape[1]
         steps = T + 1 if max_new_tokens is None else max_new_tokens
         steps = min(steps, self.max_data_len)
@@ -510,6 +492,7 @@ class LLMTranslatorModel(TranslatorTrainingMixin):
             memory_z,
             steps=steps,
             temperature=temperature,
+            cross_key_mask=cross_mask,
         )
 
     def generate(

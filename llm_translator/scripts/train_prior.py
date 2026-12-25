@@ -3,15 +3,15 @@ import time
 from pathlib import Path
 
 import torch
-from torch.nn import functional as F
 
 from shared.data import load_data_tensors, load_torch_mmap
 from shared.device import DEVICE
 from shared.paths import DATA_BUFFER, PROJECT_ROOT
 
-from .llm_translator import LLMTranslatorModel
-from .losses import stop_after_hazard_bce
-from .prior import EfficientPrior
+from .. import EfficientPrior, LLMTranslatorModel
+from ..training import prior_losses
+
+CACHE_VERSION: int = 2
 
 
 def parse_args() -> argparse.Namespace:
@@ -94,16 +94,16 @@ def build_cache(
     z_tensor = torch.empty(
         (num_entries, codec.max_latent_len, codec.latent_dim), dtype=torch.float16
     )
-    mask_tensor = torch.empty((num_entries, codec.max_latent_len), dtype=torch.bool)
+    stop_tensor = torch.empty((num_entries, codec.max_latent_len), dtype=torch.float16)
 
     with torch.no_grad():
         for start in range(0, num_entries, batch_size):
             entries = data[start : start + batch_size]
             x = make_source_batch(entries, block_size, pad_id).to(DEVICE)
-            z, _, valid = codec.encode_efficient(x)
+            z, stop_prob, _ = codec.encode_efficient(x)
             end = start + len(entries)
             z_tensor[start:end] = z.detach().to("cpu", torch.float16)
-            mask_tensor[start:end] = valid.detach().to("cpu")
+            stop_tensor[start:end] = stop_prob.detach().to("cpu", torch.float16)
             if start % (batch_size * 20) == 0:
                 print(f"缓存进度 {end} / {num_entries}")
     config = {
@@ -112,25 +112,27 @@ def build_cache(
         "pad_id": pad_id,
         "block_size": block_size,
         "codec_id": codec_id,
+        "cache_version": CACHE_VERSION,
     }
     torch.save(
-        {"z": z_tensor, "valid": mask_tensor, "config": config},
+        {"z": z_tensor, "stop_prob": stop_tensor, "config": config},
         cache_path,
     )
     print(
         f"缓存完成 {cache_path} z={tuple(z_tensor.shape)} "
-        f"valid={tuple(mask_tensor.shape)}"
+        f"stop_prob={tuple(stop_tensor.shape)}"
     )
 
 
 def load_cache(path: Path) -> tuple[torch.Tensor, torch.Tensor, dict]:
     payload = load_torch_mmap(resolve(path))
-    return payload["z"], payload["valid"], payload["config"]
+    return payload["z"], payload["stop_prob"], payload["config"]
 
 
 def cache_matches(codec: LLMTranslatorModel, config: dict, codec_id: str) -> bool:
     return (
-        config.get("latent_dim") == codec.latent_dim
+        config.get("cache_version") == CACHE_VERSION
+        and config.get("latent_dim") == codec.latent_dim
         and config.get("max_latent_len") == codec.max_latent_len
         and config.get("pad_id") == codec.pad_id
         and config.get("block_size") == codec.max_data_len - 1
@@ -150,45 +152,40 @@ def ensure_cache(
 ) -> tuple[torch.Tensor, torch.Tensor]:
     cache_path = cache_dir / f"prior_{split}.pt"
     if not rebuild and cache_path.exists():
-        z, valid, config = load_cache(cache_path)
-        if cache_matches(codec, config, codec_id):
-            print(f"使用缓存 {cache_path}")
-            return z, valid
-        print(f"缓存配置不一致，重建 {cache_path}")
+        try:
+            z, stop_prob, config = load_cache(cache_path)
+        except (KeyError, RuntimeError, ValueError):
+            print(f"缓存格式过旧，重建 {cache_path}")
+        else:
+            if cache_matches(codec, config, codec_id):
+                print(f"使用缓存 {cache_path}")
+                return z, stop_prob
+            print(f"缓存配置不一致，重建 {cache_path}")
 
     data_path = data_dir / f"{split}_data.pt"
     data = load_data_tensors(data_path)
     if max_entries > 0:
         data = data[:max_entries]
     build_cache(codec, data, cache_path, batch_size, codec.pad_id, codec_id)
-    z, valid, _ = load_cache(cache_path)
-    return z, valid
+    z, stop_prob, _ = load_cache(cache_path)
+    return z, stop_prob
 
 
 def prior_loss(
     prior: EfficientPrior,
     z: torch.Tensor,
-    valid: torch.Tensor,
+    stop_prob: torch.Tensor,
     mse_weight: float,
     stop_weight: float,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-    pred_z, stop_logits = prior(z, valid)
-    valid_count = valid.sum()
-    if int(valid_count) == 0:
-        zero = z.new_zeros(())
-        return zero, zero, zero, zero
-
-    mse = F.mse_loss(pred_z[valid], z[valid])
-    stop_loss, stop_accuracy = stop_after_hazard_bce(stop_logits, valid)
-    total = mse_weight * mse + stop_weight * stop_loss
-    return total, mse, stop_loss, stop_accuracy
+    return prior_losses(prior, z, stop_prob, mse_weight, stop_weight)
 
 
 @torch.no_grad()
 def evaluate_prior(
     prior: EfficientPrior,
     z: torch.Tensor,
-    valid: torch.Tensor,
+    stop_prob: torch.Tensor,
     batch_size: int,
     mse_weight: float,
     stop_weight: float,
@@ -198,11 +195,9 @@ def evaluate_prior(
     count = 0
     for start in range(0, z.shape[0], batch_size):
         zb = z[start : start + batch_size].to(DEVICE, torch.float32)
-        vb = valid[start : start + batch_size].to(DEVICE)
-        if not bool(vb.any()):
-            continue
+        sb = stop_prob[start : start + batch_size].to(DEVICE, torch.float32)
         loss, mse, stop_loss, stop_accuracy = prior_loss(
-            prior, zb, vb, mse_weight, stop_weight
+            prior, zb, sb, mse_weight, stop_weight
         )
         batch_count = zb.shape[0]
         totals[0] += float(loss) * batch_count
@@ -223,7 +218,7 @@ def train_prior(args: argparse.Namespace) -> None:
     codec = load_codec(args.codec)
     codec_id = f"{codec_path}|{codec_path.stat().st_mtime_ns}"
 
-    train_z, train_valid = ensure_cache(
+    train_z, train_stop = ensure_cache(
         codec=codec,
         data_dir=resolve(args.data_dir),
         cache_dir=cache_dir,
@@ -233,7 +228,7 @@ def train_prior(args: argparse.Namespace) -> None:
         rebuild=args.rebuild_cache,
         codec_id=codec_id,
     )
-    val_z, val_valid = ensure_cache(
+    val_z, val_stop = ensure_cache(
         codec=codec,
         data_dir=resolve(args.data_dir),
         cache_dir=cache_dir,
@@ -270,11 +265,9 @@ def train_prior(args: argparse.Namespace) -> None:
         for step, start in enumerate(range(0, train_z.shape[0], args.batch_size)):
             indices = permutation[start : start + args.batch_size]
             zb = train_z[indices].to(DEVICE, torch.float32)
-            vb = train_valid[indices].to(DEVICE)
-            if not bool(vb.any()):
-                continue
+            sb = train_stop[indices].to(DEVICE, torch.float32)
             loss, mse, stop_loss, stop_accuracy = prior_loss(
-                prior, zb, vb, args.mse_weight, args.stop_weight
+                prior, zb, sb, args.mse_weight, args.stop_weight
             )
             optimizer.zero_grad(set_to_none=True)
             loss.backward()
@@ -291,17 +284,17 @@ def train_prior(args: argparse.Namespace) -> None:
                     f"stop_acc {float(stop_accuracy):.3f}"
                 )
 
-        val_loss, val_mse, val_stop, val_acc = evaluate_prior(
+        val_loss, val_mse, val_stop_loss, val_acc = evaluate_prior(
             prior,
             val_z,
-            val_valid,
+            val_stop,
             args.batch_size,
             args.mse_weight,
             args.stop_weight,
         )
         print(
             f"epoch {epoch} 完成\tval_loss {val_loss:.4f}\t"
-            f"val_mse {val_mse:.4f}\tval_stop {val_stop:.4f}\t"
+            f"val_mse {val_mse:.4f}\tval_stop {val_stop_loss:.4f}\t"
             f"val_stop_acc {val_acc:.3f}\t"
             f"{time.time() - start_time:.1f}s"
         )

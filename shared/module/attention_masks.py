@@ -1,0 +1,65 @@
+import torch
+from torch.nn import functional as F
+
+
+def mask_bias(mask: torch.Tensor, neg: float = -1e4) -> torch.Tensor:
+    """把布尔掩码或 ``[0, 1]`` 存活概率转成 SDPA 的加性注意力偏置。
+
+    布尔掩码按 0 / ``neg`` 硬屏蔽；浮点概率取 ``log(p)``，与原始 QK 分数
+    相加等价于把注意力权重乘以键位置存活概率；概率为 0 的位置仍按 ``neg``
+    硬屏蔽。输入形状为 ``(B, T)`` 时返回 ``(B, 1, 1, T)``。
+    """
+    if mask.dtype != torch.bool:
+        prob = mask.to(torch.float32).clamp(0.0, 1.0)
+        bias = torch.where(
+            prob > 0,
+            torch.log(prob.clamp_min(1e-8)),
+            torch.full_like(prob, neg),
+        )
+        return bias.unsqueeze(1).unsqueeze(1)
+    bias = torch.zeros(mask.shape, dtype=torch.float32, device=mask.device)
+    bias.masked_fill_(~mask, neg)
+    return bias.unsqueeze(1).unsqueeze(1)
+
+
+def log_mask_bias(log_mask: torch.Tensor, neg: float = -1e4) -> torch.Tensor:
+    """把对数存活概率转成 SDPA 加性偏置，低于 ``neg`` 的值被截断。"""
+    return log_mask.clamp_min(neg).unsqueeze(1).unsqueeze(1)
+
+
+def hazard_prefix(
+    stop_logits: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """由 stop-after hazard logits 计算前缀存活概率与对齐后的停止概率。
+
+    ``stop_logits[:, t]`` 表示保留 ``z_t`` 之后的停止概率
+    ``h_t = P(K=t+1 | z_{<t+1})``；位置 0 始终保留，因此对齐后的
+    ``stop_prob[:, t]``（``t >= 1``）对应 ``h_{t-1}``，即是否在保留
+    ``z_{t-1}`` 后、生成 ``z_t`` 前停止。最大长度 ``L`` 作为 survival 事件。
+
+    前缀存活概率在 log 空间用 ``logsigmoid(-x)`` 累加，避免长序列累乘下溢，
+    并同时返回 ``log_prefix`` 供注意力加性偏置直接使用。返回
+    ``(soft_prefix, log_prefix, soft_len, stop_prob)``，其中
+    ``soft_prefix = exp(log_prefix)``、``soft_len = soft_prefix.sum(dim=1)``。
+    """
+    stop_prob = torch.cat(
+        [
+            torch.zeros_like(stop_logits[:, :1]),
+            torch.sigmoid(stop_logits[:, :-1]),
+        ],
+        dim=1,
+    )
+    log_keep = torch.zeros_like(stop_logits)
+    log_keep[:, 1:] = F.logsigmoid(-stop_logits[:, :-1])
+    log_prefix = torch.cumsum(log_keep, dim=1)
+    soft_prefix = torch.exp(log_prefix)
+    soft_len = soft_prefix.sum(dim=1)
+    return soft_prefix, log_prefix, soft_len, stop_prob
+
+
+def survival_prefix(stop_prob: torch.Tensor) -> torch.Tensor:
+    """由对齐后的 stop-after 停止概率计算前缀存活概率 ``soft_prefix``。
+
+    ``stop_prob[:, 0]`` 应为 0（位置 0 必保留），``soft_prefix = cumprod(1 - stop_prob)``。
+    """
+    return torch.cumprod(1.0 - stop_prob, dim=1)

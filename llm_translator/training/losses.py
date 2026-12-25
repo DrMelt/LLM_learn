@@ -1,8 +1,10 @@
 import torch
 from torch.nn import functional as F
 
-from .prior import EfficientPrior
-from .regularizer import EfficientVectorRegularizer
+from shared.module.attention_masks import survival_prefix
+
+from ..models.prior import EfficientPrior
+from ..models.regularizer import EfficientVectorRegularizer
 
 
 def masked_token_ce(
@@ -65,54 +67,66 @@ def masked_token_ce(
 
 def stop_after_hazard_bce(
     stop_logits: torch.Tensor,
-    valid_mask: torch.Tensor,
+    stop_prob: torch.Tensor,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """按 stop-after hazard 语义计算逐样本 NLL（batch 平均）与准确率。
+    """按 stop-after hazard 语义用连续停止概率计算软目标 NLL 与加权准确率。
 
-    ``stop_logits[:, j]``（``j >= 1``）表示在已保留 ``z_{0:j-1}`` 后停止的
-    logit，即 hazard ``h_{j-1} = P(K=j | K>=j, z_{0:j-1})``；位置 0 不参与。
-    样本有效长度 ``K < L`` 时在索引 ``K`` 处为正样本、``1..K-1`` 为负样本；
-    ``K = L`` 时 ``1..L-1`` 全为负样本（survival）。返回的损失是每个样本
-    有效 hazard 位置 BCE 之和再对 batch 取平均。
+    ``stop_prob[:, j]``（``j >= 1``）为编码器 stop_head 给出的在保留
+    ``z_{0:j-1}`` 后停止的概率，与先验 ``stop_logits[:, j]`` 的 hazard
+    ``h_{j-1} = P(K=j | K>=j, z_{0:j-1})`` 对齐；位置 0 不参与。
+    到达位置 ``j`` 的概率为 ``soft_prefix[:, j-1]``，其中
+    ``soft_prefix = cumprod(1 - stop_prob)``。以该概率作为权重对软目标
+    ``stop_prob`` 计算 BCE 并求和，再对 batch 取平均；准确率以同一到达概率
+    加权。
     """
     batch_size, length = stop_logits.shape
     if batch_size == 0 or length <= 1:
         zero = stop_logits.new_zeros(())
         return zero, zero
 
-    lengths = valid_mask.sum(dim=1).clamp(max=length)
-    positions = torch.arange(length, device=stop_logits.device).unsqueeze(0)
-    max_pos = lengths.clamp_max(length - 1).unsqueeze(1)
-    eligible = (positions >= 1) & (positions <= max_pos)
-
-    target = torch.zeros_like(stop_logits)
-    stop_idx = lengths.clamp_max(length - 1).unsqueeze(1)
-    stopped = (lengths < length).to(stop_logits.dtype).unsqueeze(1)
-    target.scatter_(1, stop_idx, stopped)
-
-    all_loss = F.binary_cross_entropy_with_logits(stop_logits, target, reduction="none")
-    sample_nll = (all_loss * eligible.to(all_loss.dtype)).sum(dim=1)
+    stop_prob = (
+        stop_prob.detach().to(device=stop_logits.device, dtype=stop_logits.dtype)
+    ).clamp(0.0, 1.0)
+    target_prob = stop_prob[:, 1:]
+    reach_weight = survival_prefix(stop_prob)[:, :-1]
+    bce = F.binary_cross_entropy_with_logits(
+        stop_logits[:, 1:], target_prob, reduction="none"
+    )
+    sample_nll = (bce * reach_weight).sum(dim=1)
     loss = sample_nll.mean()
 
-    predicted_stop = stop_logits >= 0
-    correct = ((predicted_stop == target.bool()) & eligible).sum().to(stop_logits.dtype)
-    accuracy = correct / eligible.sum().clamp_min(1).to(stop_logits.dtype)
+    predicted_stop = stop_logits[:, 1:] >= 0
+    correct = (
+        (predicted_stop == (target_prob >= 0.5)).to(reach_weight.dtype) * reach_weight
+    ).sum()
+    accuracy = correct / reach_weight.sum().clamp_min(1e-6)
     return loss, accuracy
 
 
 def prior_losses(
     prior: EfficientPrior,
     z: torch.Tensor,
-    valid_hard: torch.Tensor,
+    stop_prob: torch.Tensor,
     mse_weight: float,
     stop_weight: float,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """计算高效向量先验的下一向量 MSE 与 stop-after hazard NLL 加权总损失。"""
-    pred_z, prior_stop_logits = prior(z, valid_hard)
-    prior_mse = F.mse_loss(pred_z[valid_hard], z[valid_hard])
-    prior_stop, _ = stop_after_hazard_bce(prior_stop_logits, valid_hard)
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """计算高效向量先验的概率加权 MSE 与软 stop-after hazard 损失。
+
+    不再使用硬掩码 ``valid_hard``：以编码器 stop_head 的存活概率
+    ``soft_prefix = cumprod(1 - stop_prob)`` 作为向量 MSE 的概率权重，并作为
+    先验注意力的软掩码；先验的 ``stop_head`` 以 ``stop_prob`` 为软目标学习
+    停止概率。
+    """
+    soft_prefix = survival_prefix(stop_prob)
+    # 注意力软掩码使用 detached 概率，避免额外梯度经注意力偏置反向影响
+    # 编码器停止头；向量 MSE 权重保留梯度，使编码器 stop_head 从向量损失学习。
+    pred_z, prior_stop_logits = prior(z, soft_prefix.detach())
+    per_position_mse = (pred_z - z).pow(2).mean(dim=-1)
+    weight_sum = soft_prefix.sum().clamp_min(1e-6)
+    prior_mse = (per_position_mse * soft_prefix).sum() / weight_sum
+    prior_stop, stop_accuracy = stop_after_hazard_bce(prior_stop_logits, stop_prob)
     total = mse_weight * prior_mse + stop_weight * prior_stop
-    return total, prior_mse, prior_stop
+    return total, prior_mse, prior_stop, stop_accuracy
 
 
 def compute_losses(
@@ -138,7 +152,8 @@ def compute_losses(
     指标命名约定：
     - 带 ``_loss`` 后缀的是加权后参与 ``total_loss`` 的贡献项；
     - 不带后缀的原始统计量（``content_ce``、``eos_ce``、``var``、``cov``、
-      ``norm``、``prior_mse``、``prior_stop``）未乘权重，仅用于诊断。
+      ``norm``、``prior_mse``、``prior_stop``、``prior_stop_acc``）未乘权重，
+      仅用于诊断。
 
     第三个返回值 ``loss_terms`` 是未 detach 的四大分项（``token_loss``、
     ``length_loss``、``reg_loss``、``prior_loss``），它们之和即 ``total_loss``，
@@ -170,8 +185,8 @@ def compute_losses(
     reg_var_loss = regularizer.variance_weight * variance
     reg_cov_loss = regularizer.covariance_weight * covariance
     reg_norm_loss = regularizer.norm_weight * norm
-    prior_loss, prior_mse, prior_stop = prior_losses(
-        prior, z, valid_hard, prior_mse_weight, prior_stop_weight
+    prior_loss, prior_mse, prior_stop, prior_stop_acc = prior_losses(
+        prior, z, stop_prob, prior_mse_weight, prior_stop_weight
     )
     prior_mse_loss = prior_mse_weight * prior_mse
     prior_stop_loss = prior_stop_weight * prior_stop
@@ -202,6 +217,7 @@ def compute_losses(
         "prior_loss": prior_loss.detach(),
         "prior_mse": prior_mse.detach(),
         "prior_stop": prior_stop.detach(),
+        "prior_stop_acc": prior_stop_acc.detach(),
         "prior_mse_loss": prior_mse_loss.detach(),
         "prior_stop_loss": prior_stop_loss.detach(),
         "valid_len": valid_len.mean().detach(),

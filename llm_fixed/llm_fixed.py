@@ -7,7 +7,7 @@ from torch.nn import functional as F
 from shared import module
 from shared.data import CharacterMapper, get_batch
 from shared.model_base import LLM_ModelBase
-from shared.module import ForgetModule
+from shared.module import ForgetGateProjection
 
 
 class LLMFixedBlock(nn.Module):
@@ -15,21 +15,21 @@ class LLMFixedBlock(nn.Module):
 
     def __init__(self, a_embd: int, b_embd: int, head_nums: int, head_size: int):
         super().__init__()
-        self.adaptive_norm = ForgetModule(vec_dim=b_embd)
-        self.block_a2b = module.Block_A2B(
+        self.adaptive_norm = ForgetGateProjection(vec_dim=b_embd)
+        self.cross_attention_block = module.CrossAttentionBlock(
             a_embd=a_embd,
             b_embd=b_embd,
             n_head=head_nums,
             head_size=head_size,
         )
-        self.block_self = module.Block_Self(
+        self.bidirectional_attention_block = module.BidirectionalAttentionBlock(
             n_embd=b_embd, n_head=head_nums, head_size=head_size
         )
 
     def forward(self, a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
         b = self.adaptive_norm(b)
-        b = self.block_a2b(a, b)
-        b = self.block_self(b)
+        b = self.cross_attention_block(a, b)
+        b = self.bidirectional_attention_block(b)
         return b
 
 
@@ -93,11 +93,13 @@ class LLMFixedModel(LLM_ModelBase):
             b_embd=infer_dim,
         )
 
-        self.vec_to_word: module.Vec2Word = module.Vec2Word(
-            infer_embd_dim=infer_dim,
-            token_dim=token_embd,
-            vocab_size=vocab_map.max_vocab_size,
-            forecast_steps=forecast_steps,
+        self.forecast_logits_head: module.ForecastLogitsHead = (
+            module.ForecastLogitsHead(
+                infer_embd_dim=infer_dim,
+                token_dim=token_embd,
+                vocab_size=vocab_map.max_vocab_size,
+                forecast_steps=forecast_steps,
+            )
         )
 
         self.apply(self._init_weights)
@@ -135,7 +137,7 @@ class LLMFixedModel(LLM_ModelBase):
         inference_vec = self.blocks(
             token_vec, inference_vec
         )  # (B, infer_vec_nums, infer_dim)
-        logits = self.vec_to_word(inference_vec)  # (B, out_nums, vocab_size)
+        logits = self.forecast_logits_head(inference_vec)  # (B, out_nums, vocab_size)
 
         loss: torch.Tensor | None
         if targets is None:

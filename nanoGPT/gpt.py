@@ -32,7 +32,10 @@ class GPTLanguageModel(LLM_ModelBase):
             vocab_size=vocab_map.max_vocab_size, n_embd=n_embd
         )
         self.blocks: nn.Sequential = nn.Sequential(
-            *[Block(n_embd=n_embd, n_head=n_head) for _ in range(n_layer)]
+            *[
+                CausalTransformerBlock(n_embd=n_embd, n_head=n_head)
+                for _ in range(n_layer)
+            ]
         )
         # self.layer_norm = nn.LayerNorm(n_embd)  # final layer norm
         self.vec_to_word: nn.Linear = nn.Linear(n_embd, vocab_map.max_vocab_size)

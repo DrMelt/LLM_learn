@@ -8,7 +8,7 @@ from shared import model_env
 from shared.data import CharacterMapper
 from shared.paths import DATA_BUFFER, PROJECT_ROOT
 
-from .llm_translator import LLMTranslatorModel
+from .. import LLMTranslatorModel
 
 
 def parse_args() -> argparse.Namespace:
@@ -160,7 +160,6 @@ def train() -> None:
             prior_n_layer=4,
             prior_mse_weight=0.1,
             prior_stop_weight=0.1,
-            sample_stop=True,
         )
         train_env.set_model(model)
     else:

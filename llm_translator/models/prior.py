@@ -30,7 +30,7 @@ class EfficientPrior(nn.Module):
         self.input_norm: nn.LayerNorm = nn.LayerNorm(n_embd)
         self.blocks: nn.ModuleList = nn.ModuleList(
             [
-                module.Block(
+                module.CausalTransformerBlock(
                     n_embd=n_embd,
                     n_head=head_nums,
                 )
@@ -59,31 +59,29 @@ class EfficientPrior(nn.Module):
             if module.bias is not None:
                 torch.nn.init.zeros_(module.bias)
 
-    @staticmethod
-    def _mask_bias(valid: torch.Tensor, neg: float = -1e4) -> torch.Tensor:
-        if valid.dtype != torch.bool:
-            return (1.0 - valid.to(torch.float32)).unsqueeze(1).unsqueeze(1) * neg
-        bias = torch.zeros(valid.shape, dtype=torch.float32, device=valid.device)
-        bias.masked_fill_(~valid, neg)
-        return bias.unsqueeze(1).unsqueeze(1)
-
     def forward(
-        self, z: torch.Tensor, valid_mask: torch.Tensor
+        self, z: torch.Tensor, valid_mask: torch.Tensor | None = None
     ) -> tuple[torch.Tensor, torch.Tensor]:
+        """输入前缀 z 预测下一向量与 stop-after hazard。
+
+        ``valid_mask`` 为 ``None`` 时仅使用因果掩码；布尔值按硬掩码处理，
+        浮点存活概率按软掩码处理，作为 ``key_mask`` 传给注意力块。
+        """
         B, L, _ = z.shape
         if L > self.max_latent_len:
             raise ValueError("高效序列长度超过 max_latent_len")
 
         start = self.start_embedding.unsqueeze(0).expand(B, 1, -1)
         inputs = torch.cat([start, z[:, :-1]], dim=1)
-        first_valid = torch.ones((B, 1), dtype=torch.bool, device=z.device)
-        input_valid = torch.cat([first_valid, valid_mask[:, :-1]], dim=1)
-        bias = self._mask_bias(input_valid)
+        key_mask: torch.Tensor | None = None
+        if valid_mask is not None:
+            first_valid = torch.ones((B, 1), dtype=valid_mask.dtype, device=z.device)
+            key_mask = torch.cat([first_valid, valid_mask[:, :-1]], dim=1)
 
         positions = torch.arange(L, device=z.device)
         x = self.input_norm(inputs) + self.position_embedding(positions).unsqueeze(0)
         for block in self.blocks:
-            x = block(x, attn_mask=bias)
+            x = block(x, key_mask=key_mask)
 
         pred_z = self.output(x)
         # position 0 只看 start，不参与 hazard；position j >= 1 看到 z_{0:j-1}，
@@ -113,7 +111,7 @@ class EfficientPrior(nn.Module):
 
         token = self.start_embedding.view(1, 1, -1).expand(batch_size, 1, -1)
         pos_embs = self.position_embedding(torch.arange(limit, device=device))
-        blocks = cast(list[module.Block], list(self.blocks))
+        blocks = cast(list[module.CausalTransformerBlock], list(self.blocks))
         layer_kvs: list[tuple[torch.Tensor, torch.Tensor] | None] = [None] * len(blocks)
         generated: list[torch.Tensor] = []
         finished = torch.zeros(batch_size, dtype=torch.bool, device=device)
