@@ -56,6 +56,18 @@ def parse_args() -> argparse.Namespace:
         help="长度价格从 0 线性升到目标值的步数，0 表示直接使用目标值",
     )
     parser.add_argument(
+        "--prob-mask-strength",
+        type=float,
+        default=None,
+        help="概率掩码强度，缩放注意力偏置中的 log(p)，1 为原始 log(p)",
+    )
+    parser.add_argument(
+        "--prob-mask-strength-warmup-iters",
+        type=int,
+        default=None,
+        help="概率掩码强度从 0 线性升到目标值的步数，0 表示直接使用目标值",
+    )
+    parser.add_argument(
         "--grad-log-interval",
         type=int,
         default=None,
@@ -77,8 +89,10 @@ def parse_args() -> argparse.Namespace:
         "data_limit": 0,
         "save_iters": 1000,
         "warmup_iters": 4096,
-        "length_price": 0.02,
+        "length_price": 0.01,
         "length_price_warmup_iters": 1000,
+        "prob_mask_strength": 1.0,
+        "prob_mask_strength_warmup_iters": 0,
         "grad_log_interval": 100,
     }
     quick_defaults = {
@@ -92,8 +106,10 @@ def parse_args() -> argparse.Namespace:
         "data_limit": 2000,
         "save_iters": 0,
         "warmup_iters": 20,
-        "length_price": 0.02,
+        "length_price": 0.01,
         "length_price_warmup_iters": 10,
+        "prob_mask_strength": 1.0,
+        "prob_mask_strength_warmup_iters": 0,
         "grad_log_interval": 5,
     }
     defaults = quick_defaults if args.quick else normal_defaults
@@ -109,6 +125,10 @@ def parse_args() -> argparse.Namespace:
         parser.error("--grad-log-interval 不能为负")
     if args.length_price < 0 or args.length_price_warmup_iters < 0:
         parser.error("--length-price 与 --length-price-warmup-iters 不能为负")
+    if args.prob_mask_strength < 0 or args.prob_mask_strength_warmup_iters < 0:
+        parser.error(
+            "--prob-mask-strength 与 --prob-mask-strength-warmup-iters 不能为负"
+        )
 
     if args.model_dir is None:
         dir_name = "model_quick" if args.quick else "model"
@@ -160,6 +180,7 @@ def train() -> None:
             prior_n_layer=4,
             prior_mse_weight=0.1,
             prior_stop_weight=0.1,
+            prob_mask_strength=args.prob_mask_strength,
         )
         train_env.set_model(model)
     else:
@@ -168,6 +189,10 @@ def train() -> None:
     train_env.model.grad_log_interval = args.grad_log_interval
     train_env.model.length_price = args.length_price
     train_env.model.length_price_warmup_iters = args.length_price_warmup_iters
+    train_env.model.prob_mask_strength = args.prob_mask_strength
+    train_env.model.prob_mask_strength_warmup_iters = (
+        args.prob_mask_strength_warmup_iters
+    )
     train_env.model_summary(input_size=(1, args.max_data_len))
 
     train_env.setup_optimizers(
@@ -195,6 +220,8 @@ def train() -> None:
         f"save_iters={args.save_iters}, warmup_iters={args.warmup_iters}, "
         f"length_price={args.length_price}, "
         f"length_price_warmup_iters={args.length_price_warmup_iters}, "
+        f"prob_mask_strength={args.prob_mask_strength}, "
+        f"prob_mask_strength_warmup_iters={args.prob_mask_strength_warmup_iters}, "
         f"grad_log_interval={args.grad_log_interval}"
     )
 

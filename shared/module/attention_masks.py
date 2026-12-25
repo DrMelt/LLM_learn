@@ -2,18 +2,24 @@ import torch
 from torch.nn import functional as F
 
 
-def mask_bias(mask: torch.Tensor, neg: float = -1e4) -> torch.Tensor:
+def mask_bias(
+    mask: torch.Tensor, neg: float = -1e4, strength: float = 1.0
+) -> torch.Tensor:
     """把布尔掩码或 ``[0, 1]`` 存活概率转成 SDPA 的加性注意力偏置。
 
-    布尔掩码按 0 / ``neg`` 硬屏蔽；浮点概率取 ``log(p)``，与原始 QK 分数
-    相加等价于把注意力权重乘以键位置存活概率；概率为 0 的位置仍按 ``neg``
-    硬屏蔽。输入形状为 ``(B, T)`` 时返回 ``(B, 1, 1, T)``。
+    布尔掩码按 0 / ``neg`` 硬屏蔽，忽略 ``strength``；浮点概率取
+    ``strength * log(p)``，与原始 QK 分数相加等价于把注意力权重乘以键位置
+    存活概率的 ``strength`` 次方；概率为 0 的位置仍按 ``neg`` 硬屏蔽。
+    输入形状为 ``(B, T)`` 时返回 ``(B, 1, 1, T)``。
     """
+    if strength < 0.0:
+        raise ValueError("strength 不能为负")
     if mask.dtype != torch.bool:
         prob = mask.to(torch.float32).clamp(0.0, 1.0)
+        scaled = torch.log(prob.clamp_min(1e-8)) * strength
         bias = torch.where(
             prob > 0,
-            torch.log(prob.clamp_min(1e-8)),
+            scaled.clamp_min(neg),
             torch.full_like(prob, neg),
         )
         return bias.unsqueeze(1).unsqueeze(1)
@@ -22,9 +28,16 @@ def mask_bias(mask: torch.Tensor, neg: float = -1e4) -> torch.Tensor:
     return bias.unsqueeze(1).unsqueeze(1)
 
 
-def log_mask_bias(log_mask: torch.Tensor, neg: float = -1e4) -> torch.Tensor:
-    """把对数存活概率转成 SDPA 加性偏置，低于 ``neg`` 的值被截断。"""
-    return log_mask.clamp_min(neg).unsqueeze(1).unsqueeze(1)
+def log_mask_bias(
+    log_mask: torch.Tensor, neg: float = -1e4, strength: float = 1.0
+) -> torch.Tensor:
+    """把对数存活概率转成 SDPA 加性偏置，低于 ``neg`` 的值保持硬屏蔽。"""
+    if strength < 0.0:
+        raise ValueError("strength 不能为负")
+    hard = log_mask <= neg
+    safe = torch.where(hard, torch.zeros_like(log_mask), log_mask)
+    bias = torch.where(hard, torch.full_like(log_mask, neg), safe * strength)
+    return bias.unsqueeze(1).unsqueeze(1)
 
 
 def hazard_prefix(

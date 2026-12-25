@@ -40,6 +40,7 @@ class LLMTranslatorModel(TranslatorTrainingMixin):
         prior_n_layer: int = 4,
         prior_mse_weight: float = 0.1,
         prior_stop_weight: float = 0.1,
+        prob_mask_strength: float = 1.0,
     ):
         super().__init__(
             vocab_map=vocab_map,
@@ -58,6 +59,8 @@ class LLMTranslatorModel(TranslatorTrainingMixin):
             prior_mse_weight=prior_mse_weight,
             prior_stop_weight=prior_stop_weight,
         )
+        if prob_mask_strength < 0.0:
+            raise ValueError("prob_mask_strength 不能为负")
 
         self.n_embd: int = n_embd
         self.latent_dim: int = latent_dim
@@ -65,6 +68,7 @@ class LLMTranslatorModel(TranslatorTrainingMixin):
         self.max_data_len: int = max_data_len
         self.stop_threshold: float = stop_threshold
         self.length_price: float = length_price
+        self.prob_mask_strength: float = prob_mask_strength
         self.eos_weight: float = eos_weight
         self.prior_mse_weight: float = prior_mse_weight
         self.prior_stop_weight: float = prior_stop_weight
@@ -171,10 +175,17 @@ class LLMTranslatorModel(TranslatorTrainingMixin):
                 torch.nn.init.zeros_(module.bias)
 
     def _run_encoder(
-        self, x: torch.Tensor, key_mask: torch.Tensor | None
+        self,
+        x: torch.Tensor,
+        key_mask: torch.Tensor | None,
+        key_mask_strength: float = 1.0,
     ) -> torch.Tensor:
         for block in self.encoder_blocks:
-            x = block(x, key_mask=key_mask)
+            x = block(
+                x,
+                key_mask=key_mask,
+                key_mask_strength=key_mask_strength,
+            )
         return x
 
     def _run_decoder(
@@ -183,6 +194,8 @@ class LLMTranslatorModel(TranslatorTrainingMixin):
         queries: torch.Tensor,
         self_key_mask: torch.Tensor | None,
         cross_key_mask: torch.Tensor | None,
+        self_key_mask_strength: float = 1.0,
+        cross_key_mask_strength: float = 1.0,
     ) -> torch.Tensor:
         for block in self.decoder_blocks:
             queries = block(
@@ -190,6 +203,8 @@ class LLMTranslatorModel(TranslatorTrainingMixin):
                 queries,
                 self_key_mask=self_key_mask,
                 cross_key_mask=cross_key_mask,
+                self_key_mask_strength=self_key_mask_strength,
+                cross_key_mask_strength=cross_key_mask_strength,
             )
         return queries
 
@@ -197,19 +212,25 @@ class LLMTranslatorModel(TranslatorTrainingMixin):
         self,
         z: torch.Tensor,
         valid_mask: torch.Tensor,
+        mask_strength: float = 1.0,
     ) -> torch.Tensor:
         """把高效向量编码为供人类解码器交叉注意的记忆。
 
         ``valid_mask`` 原样交给注意力块：布尔掩码按硬屏蔽处理，浮点存活概率
-        由注意力内部转为 ``log(p)`` 加性偏置，使注意力权重与位置存活概率
-        成正比。编码输出再按同一掩码加权，无效位置记忆清零。
+        由注意力内部转为 ``mask_strength * log(p)`` 加性偏置，使注意力权重与
+        位置存活概率的 ``mask_strength`` 次方成正比。编码输出再按同一掩码
+        加权，无效位置记忆清零。
         """
         positions = torch.arange(z.shape[1], device=z.device)
         efficient_emb = self.efficient_to_human(
             self.efficient_norm(z)
             + self.efficient_position(positions).unsqueeze(0).expand(z.shape[0], -1, -1)
         )
-        raw_memory = self._run_encoder(efficient_emb, key_mask=valid_mask)
+        raw_memory = self._run_encoder(
+            efficient_emb,
+            key_mask=valid_mask,
+            key_mask_strength=mask_strength,
+        )
         return valid_mask.to(raw_memory.dtype).unsqueeze(-1) * raw_memory
 
     def _efficient_source(
@@ -261,7 +282,11 @@ class LLMTranslatorModel(TranslatorTrainingMixin):
         # 仅用于正则化与评估统计的确定性前缀，不参与前向注意力门控
         valid_hard = soft_prefix > self.stop_threshold
 
-        memory_z = self._efficient_memory(z, soft_prefix)
+        memory_z = self._efficient_memory(
+            z,
+            soft_prefix,
+            mask_strength=self._effective_prob_mask_strength(),
+        )
         return memory_z, soft_prefix, valid_hard, soft_len, stop_prob, z
 
     def _human_queries(self, prefix_tokens: torch.Tensor) -> torch.Tensor:
@@ -287,6 +312,7 @@ class LLMTranslatorModel(TranslatorTrainingMixin):
         prefix_tokens: torch.Tensor,
         has_padding: bool = True,
         cross_key_mask: torch.Tensor | None = None,
+        cross_key_mask_strength: float = 1.0,
     ) -> torch.Tensor:
         B = prefix_tokens.shape[0]
         queries = self._human_queries(prefix_tokens)
@@ -303,6 +329,7 @@ class LLMTranslatorModel(TranslatorTrainingMixin):
             queries,
             self_key_mask=self_mask,
             cross_key_mask=cross_key_mask,
+            cross_key_mask_strength=cross_key_mask_strength,
         )
 
     def _human_outputs(
@@ -311,9 +338,14 @@ class LLMTranslatorModel(TranslatorTrainingMixin):
         prefix_tokens: torch.Tensor,
         has_padding: bool = True,
         cross_key_mask: torch.Tensor | None = None,
+        cross_key_mask_strength: float = 1.0,
     ) -> torch.Tensor:
         hidden = self._human_hidden(
-            memory_z, prefix_tokens, has_padding, cross_key_mask
+            memory_z,
+            prefix_tokens,
+            has_padding,
+            cross_key_mask,
+            cross_key_mask_strength,
         )
         return self.human_unembed(hidden)
 
@@ -333,11 +365,13 @@ class LLMTranslatorModel(TranslatorTrainingMixin):
         if targets is not None and targets.shape[1] > self.max_data_len:
             raise ValueError("目标长度超过 max_data_len")
         target_ids = idx if targets is None else targets
+        strength = self._effective_prob_mask_strength()
         logits = self._human_outputs(
             memory_z,
             target_ids[:, :-1],
             has_padding,
             cross_key_mask=cross_mask,
+            cross_key_mask_strength=strength,
         )
         if targets is None:
             return logits, None
@@ -358,6 +392,7 @@ class LLMTranslatorModel(TranslatorTrainingMixin):
             length_price=self._effective_length_price(),
             prior_mse_weight=self.prior_mse_weight,
             prior_stop_weight=self.prior_stop_weight,
+            prior_mask_strength=strength,
         )
         return logits, total
 
@@ -376,6 +411,7 @@ class LLMTranslatorModel(TranslatorTrainingMixin):
         temperature: float,
         stop_on_eos: bool = True,
         cross_key_mask: torch.Tensor | None = None,
+        cross_key_mask_strength: float = 1.0,
     ) -> torch.Tensor:
         """带 KV cache 的逐位置解码，逐步只计算当前新位置。"""
         batch_size = memory_z.shape[0]
@@ -415,6 +451,7 @@ class LLMTranslatorModel(TranslatorTrainingMixin):
                     cross_kvs[index],
                     self_key_mask=self_mask,
                     cross_key_mask=cross_key_mask,
+                    cross_key_mask_strength=cross_key_mask_strength,
                 )
             return self.human_unembed(hidden).squeeze(1)
 
@@ -440,7 +477,8 @@ class LLMTranslatorModel(TranslatorTrainingMixin):
         """把任意高效向量序列解码为人类文本，遇到 EOS 即结束。"""
         if z.shape[1] > self.max_latent_len:
             raise ValueError("高效序列长度超过 max_latent_len")
-        memory_z = self._efficient_memory(z, valid_mask)
+        strength = self._effective_prob_mask_strength()
+        memory_z = self._efficient_memory(z, valid_mask, mask_strength=strength)
         steps = (
             self.max_data_len
             if max_new_tokens is None
@@ -452,6 +490,7 @@ class LLMTranslatorModel(TranslatorTrainingMixin):
             temperature=temperature,
             stop_on_eos=stop_on_eos,
             cross_key_mask=valid_mask,
+            cross_key_mask_strength=strength,
         )
 
     @torch.no_grad()
@@ -465,6 +504,7 @@ class LLMTranslatorModel(TranslatorTrainingMixin):
             targets[:, :-1],
             has_padding,
             cross_key_mask=cross_mask,
+            cross_key_mask_strength=self._effective_prob_mask_strength(),
         )
         valid = targets != self.pad_id
         target_eos = targets == self.eos_id
@@ -493,6 +533,7 @@ class LLMTranslatorModel(TranslatorTrainingMixin):
             steps=steps,
             temperature=temperature,
             cross_key_mask=cross_mask,
+            cross_key_mask_strength=self._effective_prob_mask_strength(),
         )
 
     def generate(

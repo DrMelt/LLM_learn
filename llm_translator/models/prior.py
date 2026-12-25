@@ -60,12 +60,16 @@ class EfficientPrior(nn.Module):
                 torch.nn.init.zeros_(module.bias)
 
     def forward(
-        self, z: torch.Tensor, valid_mask: torch.Tensor | None = None
+        self,
+        z: torch.Tensor,
+        valid_mask: torch.Tensor | None = None,
+        mask_strength: float = 1.0,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """输入前缀 z 预测下一向量与 stop-after hazard。
 
         ``valid_mask`` 为 ``None`` 时仅使用因果掩码；布尔值按硬掩码处理，
-        浮点存活概率按软掩码处理，作为 ``key_mask`` 传给注意力块。
+        浮点存活概率按 ``mask_strength * log(p)`` 软掩码处理，作为
+        ``key_mask`` 传给注意力块。
         """
         B, L, _ = z.shape
         if L > self.max_latent_len:
@@ -81,7 +85,7 @@ class EfficientPrior(nn.Module):
         positions = torch.arange(L, device=z.device)
         x = self.input_norm(inputs) + self.position_embedding(positions).unsqueeze(0)
         for block in self.blocks:
-            x = block(x, key_mask=key_mask)
+            x = block(x, key_mask=key_mask, key_mask_strength=mask_strength)
 
         pred_z = self.output(x)
         # position 0 只看 start，不参与 hazard；position j >= 1 看到 z_{0:j-1}，

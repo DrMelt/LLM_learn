@@ -29,10 +29,15 @@ class CausalTransformerBlock(nn.Module):
         attn_mask: torch.Tensor | None = None,
         is_causal: bool = True,
         key_mask: torch.Tensor | None = None,
+        key_mask_strength: float = 1.0,
     ) -> torch.Tensor:
         """``attn_mask`` 为 SDPA 原生掩码，``key_mask`` 为逐键布尔或概率掩码。"""
         x = x + self.attention(
-            x, attn_mask=attn_mask, is_causal=is_causal, key_mask=key_mask
+            x,
+            attn_mask=attn_mask,
+            is_causal=is_causal,
+            key_mask=key_mask,
+            key_mask_strength=key_mask_strength,
         )
         x = x + self.feed_forward(x)
         return x
@@ -43,9 +48,14 @@ class CausalTransformerBlock(nn.Module):
         kv_cache: tuple[torch.Tensor, torch.Tensor] | None,
         attn_mask: torch.Tensor | None = None,
         key_mask: torch.Tensor | None = None,
+        key_mask_strength: float = 1.0,
     ) -> tuple[torch.Tensor, tuple[torch.Tensor, torch.Tensor]]:
         attn_out, kv = self.attention.forward_step(
-            x, kv_cache, attn_mask, key_mask=key_mask
+            x,
+            kv_cache,
+            attn_mask,
+            key_mask=key_mask,
+            key_mask_strength=key_mask_strength,
         )
         x = x + attn_out
         x = x + self.feed_forward(x)
@@ -72,9 +82,16 @@ class CrossAttentionBlock(nn.Module):
         b: torch.Tensor,
         attn_mask: torch.Tensor | None = None,
         key_mask: torch.Tensor | None = None,
+        key_mask_strength: float = 1.0,
     ) -> torch.Tensor:
         """``attn_mask`` 为 SDPA 原生掩码，``key_mask`` 为对序列 a 的逐键掩码。"""
-        b = b + self.attention(a, b, attn_mask=attn_mask, key_mask=key_mask)
+        b = b + self.attention(
+            a,
+            b,
+            attn_mask=attn_mask,
+            key_mask=key_mask,
+            key_mask_strength=key_mask_strength,
+        )
         b = b + self.feed_forward(b)
         return b
 
@@ -106,6 +123,8 @@ class DecoderBlock(nn.Module):
         cross_attn_mask: torch.Tensor | None = None,
         self_key_mask: torch.Tensor | None = None,
         cross_key_mask: torch.Tensor | None = None,
+        self_key_mask_strength: float = 1.0,
+        cross_key_mask_strength: float = 1.0,
     ) -> torch.Tensor:
         """``*_attn_mask`` 为 SDPA 原生掩码，``*_key_mask`` 为逐键布尔或概率掩码。"""
         x = x + self.self_attention(
@@ -113,9 +132,14 @@ class DecoderBlock(nn.Module):
             attn_mask=self_attn_mask,
             is_causal=True,
             key_mask=self_key_mask,
+            key_mask_strength=self_key_mask_strength,
         )
         x = x + self.cross_attention(
-            memory, x, attn_mask=cross_attn_mask, key_mask=cross_key_mask
+            memory,
+            x,
+            attn_mask=cross_attn_mask,
+            key_mask=cross_key_mask,
+            key_mask_strength=cross_key_mask_strength,
         )
         x = x + self.feed_forward(x)
         return x
@@ -129,10 +153,16 @@ class DecoderBlock(nn.Module):
         cross_attn_mask: torch.Tensor | None = None,
         self_key_mask: torch.Tensor | None = None,
         cross_key_mask: torch.Tensor | None = None,
+        self_key_mask_strength: float = 1.0,
+        cross_key_mask_strength: float = 1.0,
     ) -> tuple[torch.Tensor, tuple[torch.Tensor, torch.Tensor]]:
         """增量解码一步：x 为 (B, 1, C)，cross_kv 已由整段 memory 预计算。"""
         attn_out, new_self_kv = self.self_attention.forward_step(
-            x, self_kv, self_attn_mask, key_mask=self_key_mask
+            x,
+            self_kv,
+            self_attn_mask,
+            key_mask=self_key_mask,
+            key_mask_strength=self_key_mask_strength,
         )
         x = x + attn_out
         x = x + self.cross_attention.forward_cached(
@@ -140,6 +170,7 @@ class DecoderBlock(nn.Module):
             cross_kv,
             attn_mask=cross_attn_mask,
             key_mask=cross_key_mask,
+            key_mask_strength=cross_key_mask_strength,
         )
         x = x + self.feed_forward(x)
         return x, new_self_kv
@@ -181,8 +212,14 @@ class BidirectionalAttentionBlock(nn.Module):
         x: torch.Tensor,
         attn_mask: torch.Tensor | None = None,
         key_mask: torch.Tensor | None = None,
+        key_mask_strength: float = 1.0,
     ) -> torch.Tensor:
         """``attn_mask`` 为 SDPA 原生掩码，``key_mask`` 为逐键布尔或概率掩码。"""
-        added = x + self.self_attention(x, attn_mask=attn_mask, key_mask=key_mask)
+        added = x + self.self_attention(
+            x,
+            attn_mask=attn_mask,
+            key_mask=key_mask,
+            key_mask_strength=key_mask_strength,
+        )
         x = x + self.feed_forward(added)
         return x

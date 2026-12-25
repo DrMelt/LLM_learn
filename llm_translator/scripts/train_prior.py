@@ -41,12 +41,21 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--weight-decay", type=float, default=0.01)
     parser.add_argument("--mse-weight", type=float, default=1.0)
     parser.add_argument("--stop-weight", type=float, default=0.1)
+    parser.add_argument(
+        "--mask-strength",
+        type=float,
+        default=1.0,
+        help="概率掩码强度，缩放先验注意力偏置中的 log(p)",
+    )
     parser.add_argument("--n-layer", type=int, default=4)
     parser.add_argument("--head-nums", type=int, default=4)
     parser.add_argument("--max-entries", type=int, default=0)
     parser.add_argument("--rebuild-cache", action="store_true")
     parser.add_argument("--log-interval", type=int, default=50)
-    return parser.parse_args()
+    args = parser.parse_args()
+    if args.mask_strength < 0:
+        parser.error("--mask-strength 不能为负")
+    return args
 
 
 def resolve(path: Path) -> Path:
@@ -177,8 +186,16 @@ def prior_loss(
     stop_prob: torch.Tensor,
     mse_weight: float,
     stop_weight: float,
+    mask_strength: float = 1.0,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-    return prior_losses(prior, z, stop_prob, mse_weight, stop_weight)
+    return prior_losses(
+        prior,
+        z,
+        stop_prob,
+        mse_weight,
+        stop_weight,
+        mask_strength=mask_strength,
+    )
 
 
 @torch.no_grad()
@@ -189,6 +206,7 @@ def evaluate_prior(
     batch_size: int,
     mse_weight: float,
     stop_weight: float,
+    mask_strength: float = 1.0,
 ) -> tuple[float, float, float, float]:
     prior.eval()
     totals = [0.0, 0.0, 0.0, 0.0]
@@ -197,7 +215,12 @@ def evaluate_prior(
         zb = z[start : start + batch_size].to(DEVICE, torch.float32)
         sb = stop_prob[start : start + batch_size].to(DEVICE, torch.float32)
         loss, mse, stop_loss, stop_accuracy = prior_loss(
-            prior, zb, sb, mse_weight, stop_weight
+            prior,
+            zb,
+            sb,
+            mse_weight,
+            stop_weight,
+            mask_strength=mask_strength,
         )
         batch_count = zb.shape[0]
         totals[0] += float(loss) * batch_count
@@ -267,7 +290,12 @@ def train_prior(args: argparse.Namespace) -> None:
             zb = train_z[indices].to(DEVICE, torch.float32)
             sb = train_stop[indices].to(DEVICE, torch.float32)
             loss, mse, stop_loss, stop_accuracy = prior_loss(
-                prior, zb, sb, args.mse_weight, args.stop_weight
+                prior,
+                zb,
+                sb,
+                args.mse_weight,
+                args.stop_weight,
+                mask_strength=args.mask_strength,
             )
             optimizer.zero_grad(set_to_none=True)
             loss.backward()
@@ -291,6 +319,7 @@ def train_prior(args: argparse.Namespace) -> None:
             args.batch_size,
             args.mse_weight,
             args.stop_weight,
+            args.mask_strength,
         )
         print(
             f"epoch {epoch} 完成\tval_loss {val_loss:.4f}\t"

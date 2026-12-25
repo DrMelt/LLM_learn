@@ -32,13 +32,14 @@ def _causal_mask(
 def _resolve_attn_mask(
     attn_mask: torch.Tensor | None,
     key_mask: torch.Tensor | None,
+    key_mask_strength: float = 1.0,
 ) -> torch.Tensor | None:
     """返回 SDPA 原生掩码；``key_mask`` 是逐键布尔或概率掩码。"""
     if key_mask is None:
         return attn_mask
     if attn_mask is not None:
         raise ValueError("attn_mask 与 key_mask 不能同时提供")
-    return mask_bias(key_mask)
+    return mask_bias(key_mask, strength=key_mask_strength)
 
 
 class CrossAttentionHead(nn.Module):
@@ -86,6 +87,7 @@ class CausalSelfAttention(nn.Module):
         attn_mask: torch.Tensor | None = None,
         is_causal: bool = True,
         key_mask: torch.Tensor | None = None,
+        key_mask_strength: float = 1.0,
     ) -> torch.Tensor:
         """``attn_mask`` 为 SDPA 原生掩码，``key_mask`` 为逐键布尔或概率掩码。"""
         T = x.shape[1]
@@ -93,7 +95,7 @@ class CausalSelfAttention(nn.Module):
         q = _split_heads(q, self.num_heads, self.head_size)
         k = _split_heads(k, self.num_heads, self.head_size)
         v = _split_heads(v, self.num_heads, self.head_size)
-        attn_mask = _resolve_attn_mask(attn_mask, key_mask)
+        attn_mask = _resolve_attn_mask(attn_mask, key_mask, key_mask_strength)
         if attn_mask is not None and is_causal:
             causal_mask = _causal_mask(T, T, x.device, attn_mask.dtype)
             if attn_mask.dtype == torch.bool:
@@ -112,6 +114,7 @@ class CausalSelfAttention(nn.Module):
         kv_cache: tuple[torch.Tensor, torch.Tensor] | None,
         attn_mask: torch.Tensor | None = None,
         key_mask: torch.Tensor | None = None,
+        key_mask_strength: float = 1.0,
     ) -> tuple[torch.Tensor, tuple[torch.Tensor, torch.Tensor]]:
         """增量前向：x 为单个位置 (B, 1, C)，返回输出与更新后的 (k, v) 缓存。"""
         q, k, v = self.qkv_projection(x).split(self.inner_dim, dim=-1)
@@ -123,7 +126,10 @@ class CausalSelfAttention(nn.Module):
             v = torch.cat([kv_cache[1], v], dim=2)
         # 当前位置位于序列末尾，对已有前缀全可见，无需因果掩码
         out = F.scaled_dot_product_attention(
-            q, k, v, attn_mask=_resolve_attn_mask(attn_mask, key_mask)
+            q,
+            k,
+            v,
+            attn_mask=_resolve_attn_mask(attn_mask, key_mask, key_mask_strength),
         )
         return self.output_projection(_merge_heads(out)), (k, v)
 
@@ -144,6 +150,7 @@ class BidirectionalSelfAttention(nn.Module):
         x: torch.Tensor,
         attn_mask: torch.Tensor | None = None,
         key_mask: torch.Tensor | None = None,
+        key_mask_strength: float = 1.0,
     ) -> torch.Tensor:
         """``attn_mask`` 为 SDPA 原生掩码，``key_mask`` 为逐键布尔或概率掩码。"""
         q, k, v = self.qkv_projection(x).split(self.inner_dim, dim=-1)
@@ -151,7 +158,10 @@ class BidirectionalSelfAttention(nn.Module):
         k = _split_heads(k, self.num_heads, self.head_size)
         v = _split_heads(v, self.num_heads, self.head_size)
         out = F.scaled_dot_product_attention(
-            q, k, v, attn_mask=_resolve_attn_mask(attn_mask, key_mask)
+            q,
+            k,
+            v,
+            attn_mask=_resolve_attn_mask(attn_mask, key_mask, key_mask_strength),
         )
         return self.output_projection(_merge_heads(out))
 
@@ -181,12 +191,16 @@ class CrossAttention(nn.Module):
         b: torch.Tensor,
         attn_mask: torch.Tensor | None = None,
         key_mask: torch.Tensor | None = None,
+        key_mask_strength: float = 1.0,
     ) -> torch.Tensor:
         """``attn_mask`` 为 SDPA 原生掩码，``key_mask`` 为对序列 a 的逐键掩码。"""
         q = _split_heads(self.query_projection(b), self.num_heads, self.head_size)
         k, v = self.project_key_value(a)
         out = F.scaled_dot_product_attention(
-            q, k, v, attn_mask=_resolve_attn_mask(attn_mask, key_mask)
+            q,
+            k,
+            v,
+            attn_mask=_resolve_attn_mask(attn_mask, key_mask, key_mask_strength),
         )
         return self.output_projection(_merge_heads(out))
 
@@ -196,11 +210,15 @@ class CrossAttention(nn.Module):
         kv: tuple[torch.Tensor, torch.Tensor],
         attn_mask: torch.Tensor | None = None,
         key_mask: torch.Tensor | None = None,
+        key_mask_strength: float = 1.0,
     ) -> torch.Tensor:
         """``attn_mask`` 为 SDPA 原生掩码，``key_mask`` 为对缓存 key 的逐键掩码。"""
         q = _split_heads(self.query_projection(b), self.num_heads, self.head_size)
         out = F.scaled_dot_product_attention(
-            q, kv[0], kv[1], attn_mask=_resolve_attn_mask(attn_mask, key_mask)
+            q,
+            kv[0],
+            kv[1],
+            attn_mask=_resolve_attn_mask(attn_mask, key_mask, key_mask_strength),
         )
         return self.output_projection(_merge_heads(out))
 

@@ -109,21 +109,23 @@ def prior_losses(
     stop_prob: torch.Tensor,
     mse_weight: float,
     stop_weight: float,
+    mask_strength: float = 1.0,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """计算高效向量先验的概率加权 MSE 与软 stop-after hazard 损失。
 
     不再使用硬掩码 ``valid_hard``：以编码器 stop_head 的存活概率
     ``soft_prefix = cumprod(1 - stop_prob)`` 作为向量 MSE 的概率权重，并作为
     先验注意力的软掩码；先验的 ``stop_head`` 以 ``stop_prob`` 为软目标学习
-    停止概率。
+    停止概率。概率权重与注意力软掩码均 detach，先验损失不向编码器停止头
+    回传梯度；``mask_strength`` 缩放注意力偏置中的 ``log(p)``。
     """
-    soft_prefix = survival_prefix(stop_prob)
-    # 注意力软掩码使用 detached 概率，避免额外梯度经注意力偏置反向影响
-    # 编码器停止头；向量 MSE 权重保留梯度，使编码器 stop_head 从向量损失学习。
-    pred_z, prior_stop_logits = prior(z, soft_prefix.detach())
+    # detach 后先验损失不会经概率权重或注意力偏置反向影响编码器 stop_head；
+    # z 仍保留梯度，使先验损失可以更新编码器与潜向量表示。
+    weights = survival_prefix(stop_prob).detach()
+    pred_z, prior_stop_logits = prior(z, weights, mask_strength=mask_strength)
     per_position_mse = (pred_z - z).pow(2).mean(dim=-1)
-    weight_sum = soft_prefix.sum().clamp_min(1e-6)
-    prior_mse = (per_position_mse * soft_prefix).sum() / weight_sum
+    weight_sum = weights.sum().clamp_min(1e-6)
+    prior_mse = (per_position_mse * weights).sum() / weight_sum
     prior_stop, stop_accuracy = stop_after_hazard_bce(prior_stop_logits, stop_prob)
     total = mse_weight * prior_mse + stop_weight * prior_stop
     return total, prior_mse, prior_stop, stop_accuracy
@@ -146,6 +148,7 @@ def compute_losses(
     length_price: float,
     prior_mse_weight: float,
     prior_stop_weight: float,
+    prior_mask_strength: float = 1.0,
 ) -> tuple[torch.Tensor, dict[str, float | torch.Tensor], dict[str, torch.Tensor]]:
     """汇总重建、可微长度、向量正则与先验损失，并返回完整日志指标与可微分项。
 
@@ -186,7 +189,12 @@ def compute_losses(
     reg_cov_loss = regularizer.covariance_weight * covariance
     reg_norm_loss = regularizer.norm_weight * norm
     prior_loss, prior_mse, prior_stop, prior_stop_acc = prior_losses(
-        prior, z, stop_prob, prior_mse_weight, prior_stop_weight
+        prior,
+        z,
+        stop_prob,
+        prior_mse_weight,
+        prior_stop_weight,
+        mask_strength=prior_mask_strength,
     )
     prior_mse_loss = prior_mse_weight * prior_mse
     prior_stop_loss = prior_stop_weight * prior_stop
