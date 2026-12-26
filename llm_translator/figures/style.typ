@@ -50,7 +50,7 @@
 }
 
 
-// 操作级小方块：主标签为算子名/符号，副标签为维度或公式。
+// 操作级小方块：主标签为算子名/符号，副标签为维度映射，shape 为输出张量形状。
 #let op(
   name,
   x,
@@ -59,10 +59,12 @@
   h,
   title,
   sub: none,
+  shape: none,
   kind: "data",
   fill: white,
   title-size: 6.0pt,
   sub-size: 4.6pt,
+  shape-size: 2.9pt,
   dashed: false,
 ) = {
   let st = palette.at(kind)
@@ -74,10 +76,15 @@
   node(
     p(x, y),
     align(center + horizon)[
+      #set par(leading: 0.34em)
       #text(size: title-size, weight: "bold", fill: ink)[#title]
       #if sub != none {
         linebreak()
         text(size: sub-size, fill: muted)[#sub]
+      }
+      #if shape != none {
+        linebreak()
+        text(size: shape-size, fill: muted)[#shape]
       }
     ],
     name: name,
@@ -91,7 +98,7 @@
   )
 }
 
-// 数据张量胶囊：主标签为符号（粗体），副标签为形状。
+// 数据张量胶囊：主标签为符号（粗体），副标签为形状，note 为补充公式/来源。
 #let tensor(
   name,
   x,
@@ -99,19 +106,26 @@
   w,
   symbol,
   shape: none,
+  note: none,
   h: 0.58,
   kind: "data",
   size: 5.7pt,
   shape-size: 4.35pt,
+  note-size: 2.8pt,
 ) = {
   let st = palette.at(kind)
   node(
     p(x, y),
     align(center + horizon)[
+      #set par(leading: 0.34em)
       #text(size: size, weight: "bold", fill: ink)[#symbol]
       #if shape != none {
         linebreak()
         text(size: shape-size, fill: muted)[#shape]
+      }
+      #if note != none {
+        linebreak()
+        text(size: note-size, fill: muted)[#note]
       }
     ],
     name: name,
@@ -127,7 +141,8 @@
 
 
 // 4×4 注意力掩码图标：深色格表示可见的键位置，列方向深浅表示 soft_prefix 软权重。
-// full = 双向全可见；causal = 下三角因果；soft-prefix = 按列衰减的软掩码；
+// full = 双向全可见；causal = 下三角因果；key = 逐键掩码（末列被屏蔽）；
+// soft-prefix = 按列衰减的软掩码；
 // causal-soft-prefix = 因果掩码叠加按列衰减的 soft_prefix 软权重。
 #let maskgrid(kind: "full", n: 4, c: 0.052, gap: 0.010) = {
   let soft-fills = (
@@ -141,6 +156,7 @@
     for col in range(n) {
       let active = if kind == "full" { true }
         else if kind == "causal" { r >= col }
+        else if kind == "key" { col < n - 1 }
         else if kind == "soft-prefix" { true }
         else if kind == "causal-soft-prefix" { r >= col }
         else { false }
@@ -183,15 +199,21 @@
   mask: "full",
   label: [Attn],
   sub: none,
+  shape: none,
   mask-c: 0.060,
+  shape-size: 2.7pt,
 ) = {
   let st = palette.at(kind)
-  let items = (
-    mask-icon(kind: mask, c: mask-c),
-    text(size: 4.95pt, weight: "bold", fill: st.stroke)[#label],
-  )
+  let items = ()
+  if mask != none {
+    items.push(mask-icon(kind: mask, c: mask-c))
+  }
+  items.push(text(size: 4.95pt, weight: "bold", fill: st.stroke)[#label])
   if sub != none {
     items.push(text(size: 4.0pt, fill: muted)[#sub])
+  }
+  if shape != none {
+    items.push(text(size: shape-size, fill: muted, shape))
   }
   node(
     p(x, y),
@@ -223,9 +245,12 @@
   kind: "enc",
   count: 2,
   mask: "full",
+  cross-mask: none,
   title-size: 6.0pt,
   badge-size: 4.9pt,
   badge: none,
+  shape: none,
+  shape-size: 3.2pt,
 ) = {
   let st = palette.at(kind)
   let nodes = ()
@@ -242,28 +267,43 @@
       inset: 0pt,
     ))
   }
+  let badge-body = if badge != none {
+    text(size: badge-size, weight: "bold", fill: st.stroke, badge)
+  } else {
+    text(size: badge-size, weight: "bold", fill: st.stroke)[$times #count$]
+  }
+  let extra = ()
+  if shape != none {
+    extra.push(text(size: shape-size, fill: muted, shape))
+  }
+  let mask-body = if cross-mask != none {
+    box(stack(
+      dir: ltr,
+      spacing: 0.035cm,
+      align(center + horizon, mask-icon(kind: mask, n: 4, c: 0.050, gap: 0.009)),
+      align(center + horizon, text(size: 4.4pt, fill: muted)[$+$]),
+      align(center + horizon, mask-icon(kind: cross-mask, n: 4, c: 0.050, gap: 0.009)),
+    ))
+  } else {
+    mask-icon(kind: mask, c: 0.058, gap: 0.010)
+  }
   let body = if mask != none {
     align(center + horizon, stack(
       dir: ttb,
-      spacing: 0.035cm,
-      mask-icon(kind: mask, c: 0.058, gap: 0.010),
+      spacing: 0.030cm,
+      mask-body,
       text(size: title-size, weight: "bold", fill: ink, title),
-      if badge != none {
-        text(size: badge-size, weight: "bold", fill: st.stroke, badge)
-      } else {
-        text(size: badge-size, weight: "bold", fill: st.stroke)[$times #count$]
-      },
+      badge-body,
+      ..extra,
     ))
   } else {
-    align(center + horizon)[
-      #text(size: title-size, weight: "bold", fill: ink)[#title]
-      #linebreak()
-      #if badge != none {
-        text(size: badge-size, weight: "bold", fill: st.stroke, badge)
-      } else {
-        text(size: badge-size, weight: "bold", fill: st.stroke)[$times #count$]
-      }
-    ]
+    align(center + horizon, stack(
+      dir: ttb,
+      spacing: 0.025cm,
+      text(size: title-size, weight: "bold", fill: ink, title),
+      badge-body,
+      ..extra,
+    ))
   }
   nodes.push(node(
     p(x, y),
@@ -367,6 +407,20 @@
 
 // 边标签统一加白底，避免压在连线或卡片边框上。
 #let elabel(e) = box([#e.label], inset: 0.1em, radius: 0.1em, fill: white)
+
+// 两行边标签：主行为数据名，副行为张量形状；shape 为 none 时退化为单行。
+#let tlabel(name, shape: none, name-size: 4.3pt, shape-size: 3.3pt) = align(center, stack(
+  dir: ttb,
+  spacing: 0.015cm,
+  text(size: name-size, weight: "bold", fill: ink, name),
+  ..if shape != none { (text(size: shape-size, fill: muted, shape),) } else { () },
+))
+
+// 无边框小注记，用于维度记号或损失项说明。
+#let note(x, y, body, size: 2.9pt, fill: muted) = node(
+  p(x, y),
+  text(size: size, fill: fill, body),
+)
 
 #let subfig-head(body) = block(
   above: 0.3cm,
