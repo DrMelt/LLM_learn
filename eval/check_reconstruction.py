@@ -50,6 +50,7 @@ def main() -> None:
         or hasattr(model, "direction_embedding")
         or not hasattr(model, "eos_id")
         or not hasattr(model, "latent_dim")
+        or not hasattr(model, "latent_decoder_blocks")
     ):
         raise RuntimeError("checkpoint 与当前结构不兼容，请重新训练")
 
@@ -72,7 +73,7 @@ def main() -> None:
 
     with torch.no_grad():
         for _ in range(args.iters):
-            x, y, has_padding = get_autoencode_batch(
+            x, y, has_padding, _ = get_autoencode_batch(
                 data=data,
                 block_size=block_size,
                 batch_size=args.batch_size,

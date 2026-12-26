@@ -97,9 +97,12 @@ class CrossAttentionBlock(nn.Module):
 
 
 class DecoderBlock(nn.Module):
-    """共享解码器块：因果自注意力、对源记忆的交叉注意力、前馈网络。"""
+    """解码器块：交叉注意力、交叉注意力后的前馈网络、因果自注意力、自注意力后的前馈网络。
 
-    def __init__(self, n_embd: int, n_head: int):
+    ``n_embd`` 为查询/残差宽度，``memory_dim`` 为交叉注意力记忆宽度（默认等于 ``n_embd``）。
+    """
+
+    def __init__(self, n_embd: int, n_head: int, memory_dim: int | None = None):
         super().__init__()
 
         self.self_attention = CausalSelfAttention(
@@ -110,10 +113,11 @@ class DecoderBlock(nn.Module):
         self.cross_attention = CrossAttention(
             num_heads=n_head,
             head_size=n_embd // n_head,
-            a_embd=n_embd,
+            a_embd=n_embd if memory_dim is None else memory_dim,
             b_embd=n_embd,
         )
-        self.feed_forward = FeedForward(n_embd=n_embd, active_nums=4 * n_embd)
+        self.feed_forward_cross = FeedForward(n_embd=n_embd, active_nums=4 * n_embd)
+        self.feed_forward_self = FeedForward(n_embd=n_embd, active_nums=4 * n_embd)
 
     def forward(
         self,
@@ -127,13 +131,6 @@ class DecoderBlock(nn.Module):
         cross_key_mask_strength: float = 1.0,
     ) -> torch.Tensor:
         """``*_attn_mask`` 为 SDPA 原生掩码，``*_key_mask`` 为逐键布尔或概率掩码。"""
-        x = x + self.self_attention(
-            x,
-            attn_mask=self_attn_mask,
-            is_causal=True,
-            key_mask=self_key_mask,
-            key_mask_strength=self_key_mask_strength,
-        )
         x = x + self.cross_attention(
             memory,
             x,
@@ -141,7 +138,15 @@ class DecoderBlock(nn.Module):
             key_mask=cross_key_mask,
             key_mask_strength=cross_key_mask_strength,
         )
-        x = x + self.feed_forward(x)
+        x = x + self.feed_forward_cross(x)
+        x = x + self.self_attention(
+            x,
+            attn_mask=self_attn_mask,
+            is_causal=True,
+            key_mask=self_key_mask,
+            key_mask_strength=self_key_mask_strength,
+        )
+        x = x + self.feed_forward_self(x)
         return x
 
     def forward_step(
@@ -157,6 +162,14 @@ class DecoderBlock(nn.Module):
         cross_key_mask_strength: float = 1.0,
     ) -> tuple[torch.Tensor, tuple[torch.Tensor, torch.Tensor]]:
         """增量解码一步：x 为 (B, 1, C)，cross_kv 已由整段 memory 预计算。"""
+        x = x + self.cross_attention.forward_cached(
+            x,
+            cross_kv,
+            attn_mask=cross_attn_mask,
+            key_mask=cross_key_mask,
+            key_mask_strength=cross_key_mask_strength,
+        )
+        x = x + self.feed_forward_cross(x)
         attn_out, new_self_kv = self.self_attention.forward_step(
             x,
             self_kv,
@@ -165,14 +178,7 @@ class DecoderBlock(nn.Module):
             key_mask_strength=self_key_mask_strength,
         )
         x = x + attn_out
-        x = x + self.cross_attention.forward_cached(
-            x,
-            cross_kv,
-            attn_mask=cross_attn_mask,
-            key_mask=cross_key_mask,
-            key_mask_strength=cross_key_mask_strength,
-        )
-        x = x + self.feed_forward(x)
+        x = x + self.feed_forward_self(x)
         return x, new_self_kv
 
 

@@ -45,6 +45,7 @@ def main() -> None:
         or hasattr(codec, "direction_embedding")
         or not hasattr(codec, "eos_id")
         or not hasattr(codec, "latent_dim")
+        or not hasattr(codec, "latent_decoder_blocks")
         or not hasattr(codec, "prior")
     ):
         raise RuntimeError("checkpoint 与当前结构不兼容，请重新训练")

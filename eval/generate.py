@@ -57,6 +57,7 @@ def main() -> None:
         or hasattr(model, "direction_embedding")
         or not hasattr(model, "eos_id")
         or not hasattr(model, "latent_dim")
+        or not hasattr(model, "latent_decoder_blocks")
     ):
         raise RuntimeError("checkpoint 与当前结构不兼容，请重新训练")
     character_mapper = model.vocab_map

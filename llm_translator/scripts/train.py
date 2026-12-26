@@ -74,6 +74,12 @@ def parse_args() -> argparse.Namespace:
         help="梯度贡献统计间隔，0 表示关闭（默认与 eval_interval 对齐）",
     )
     parser.add_argument(
+        "--length-bucket-size",
+        type=int,
+        default=None,
+        help="批内变长采样的长度桶宽，0 表示逐样本独立采样",
+    )
+    parser.add_argument(
         "--model-dir", type=Path, default=None, help="模型保存/加载目录"
     )
     args = parser.parse_args()
@@ -94,6 +100,7 @@ def parse_args() -> argparse.Namespace:
         "prob_mask_strength": 1.0,
         "prob_mask_strength_warmup_iters": 0,
         "grad_log_interval": 100,
+        "length_bucket_size": 32,
     }
     quick_defaults = {
         "max_steps": 20,
@@ -111,6 +118,7 @@ def parse_args() -> argparse.Namespace:
         "prob_mask_strength": 1.0,
         "prob_mask_strength_warmup_iters": 0,
         "grad_log_interval": 5,
+        "length_bucket_size": 32,
     }
     defaults = quick_defaults if args.quick else normal_defaults
     for key, value in defaults.items():
@@ -123,6 +131,8 @@ def parse_args() -> argparse.Namespace:
         parser.error("--max-steps、--data-limit 不能为负，--warmup-iters 必须大于 0")
     if args.grad_log_interval < 0:
         parser.error("--grad-log-interval 不能为负")
+    if args.length_bucket_size < 0:
+        parser.error("--length-bucket-size 不能为负")
     if args.length_price < 0 or args.length_price_warmup_iters < 0:
         parser.error("--length-price 与 --length-price-warmup-iters 不能为负")
     if args.prob_mask_strength < 0 or args.prob_mask_strength_warmup_iters < 0:
@@ -193,6 +203,7 @@ def train() -> None:
     train_env.model.prob_mask_strength_warmup_iters = (
         args.prob_mask_strength_warmup_iters
     )
+    train_env.model.length_bucket_size = args.length_bucket_size
     train_env.model_summary(input_size=(1, args.max_data_len))
 
     train_env.setup_optimizers(
@@ -222,7 +233,8 @@ def train() -> None:
         f"length_price_warmup_iters={args.length_price_warmup_iters}, "
         f"prob_mask_strength={args.prob_mask_strength}, "
         f"prob_mask_strength_warmup_iters={args.prob_mask_strength_warmup_iters}, "
-        f"grad_log_interval={args.grad_log_interval}"
+        f"grad_log_interval={args.grad_log_interval}, "
+        f"length_bucket_size={args.length_bucket_size}"
     )
 
     train_env.train_loop(

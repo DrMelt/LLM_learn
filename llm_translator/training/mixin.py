@@ -1,8 +1,6 @@
-import random
-
 import torch
 
-from shared.data import get_autoencode_batch
+from shared.data import get_autoencode_batch, sample_batch_lengths
 from shared.model_base import LLM_ModelBase
 
 
@@ -24,6 +22,8 @@ class TranslatorTrainingMixin(LLM_ModelBase):
     prob_mask_strength: float = 1.0
     # 大于 0 时训练阶段概率掩码强度从 0 线性升到 prob_mask_strength 的步数
     prob_mask_strength_warmup_iters: int = 0
+    # 批内变长采样的长度桶宽；0 表示每个样本独立采样（批内最大长度对齐）
+    length_bucket_size: int = 32
 
     def _effective_length_price(self) -> float:
         """当前训练步使用的长度价格：线性预热，评估时始终使用目标价格。"""
@@ -83,6 +83,8 @@ class TranslatorTrainingMixin(LLM_ModelBase):
         """把参数名映射到模块组，用于分模块统计梯度范数。"""
         if name.startswith("encoder_blocks."):
             return "encoder"
+        if name.startswith("latent_decoder_blocks."):
+            return "latent_decoder"
         if name.startswith("decoder_blocks."):
             return "decoder"
         if name.startswith("prior."):
@@ -124,7 +126,14 @@ class TranslatorTrainingMixin(LLM_ModelBase):
             group_sq[group] = group_sq.get(group, 0.0) + float(
                 param.grad.detach().pow(2).sum()
             )
-        for group in ("human", "encoder", "decoder", "latent", "prior"):
+        for group in (
+            "human",
+            "encoder",
+            "latent_decoder",
+            "decoder",
+            "latent",
+            "prior",
+        ):
             metrics[f"grad_group_{group}_norm"] = group_sq.get(group, 0.0) ** 0.5
         return metrics
 
@@ -140,29 +149,46 @@ class TranslatorTrainingMixin(LLM_ModelBase):
         out: dict[str, torch.Tensor] = {}
         self.eval()
         max_content_len = self.max_data_len - 1
-        block_start = min(block_size_range[0], max_content_len)
-        block_end = min(block_size_range[1], max_content_len)
-        block_size_samples: list[int] = [
-            max(1, int(v))
-            for v in torch.linspace(
-                block_start,
-                block_end,
-                steps=eval_iters,
-                dtype=torch.int32,
-            ).tolist()
+        block_start = max(1, min(block_size_range[0], max_content_len))
+        block_end = max(block_start, min(block_size_range[1], max_content_len))
+        bucket_ids: list[int | None] = [None] * eval_iters
+        if self.length_bucket_size > 0:
+            first_bucket = (block_start - 1) // self.length_bucket_size
+            last_bucket = (block_end - 1) // self.length_bucket_size
+            bucket_ids = (
+                [first_bucket + (last_bucket - first_bucket) // 2]
+                if eval_iters == 1
+                else [
+                    first_bucket
+                    + (k * (last_bucket - first_bucket)) // (eval_iters - 1)
+                    for k in range(eval_iters)
+                ]
+            )
+        # 训练/验证共用同一组长度采样，避免两套 split 的 loss 口径受长度差异干扰
+        batch_lengths: list[list[int]] = [
+            sample_batch_lengths(
+                batch_size=batch_size,
+                max_length=block_end,
+                bucket_size=self.length_bucket_size,
+                bucket=bucket_ids[k],
+                min_length=block_start,
+            )
+            for k in range(eval_iters)
         ]
         data = {"train": train_data, "val": val_data}
         for split in ["train", "val"]:
             losses = torch.zeros(eval_iters)
             metric_totals: dict[str, torch.Tensor] = {}
             for k in range(eval_iters):
-                X, Y, has_padding = get_autoencode_batch(
+                lengths = batch_lengths[k]
+                X, Y, has_padding, _ = get_autoencode_batch(
                     data=data[split],
-                    block_size=block_size_samples[k],
+                    block_size=block_end,
                     batch_size=batch_size,
                     pad_value=self.pad_id,
                     return_padding=True,
                     eos_id=self.eos_id,
+                    lengths=lengths,
                 )
                 _, loss = self(X, Y, has_padding=has_padding)
                 assert loss is not None
@@ -207,16 +233,21 @@ class TranslatorTrainingMixin(LLM_ModelBase):
         term_grad_totals: dict[str, torch.Tensor] = {}
         metric_totals: dict[str, torch.Tensor] = {}
         for _ in range(accum_steps):
-            data_sample_len = random.randint(
-                1, min(max_data_len - 1, self.max_data_len - 1)
+            max_content_len = min(max_data_len - 1, self.max_data_len - 1)
+            lengths = sample_batch_lengths(
+                batch_size=batch_size,
+                max_length=max_content_len,
+                bucket_size=self.length_bucket_size,
+                min_length=1,
             )
-            xb, yb, has_padding = get_autoencode_batch(
+            xb, yb, has_padding, _ = get_autoencode_batch(
                 data=data,
-                block_size=data_sample_len,
+                block_size=max_content_len,
                 batch_size=batch_size,
                 pad_value=self.pad_id,
                 return_padding=True,
                 eos_id=self.eos_id,
+                lengths=lengths,
             )
             _, loss = self(xb, yb, has_padding=has_padding)
             assert loss is not None

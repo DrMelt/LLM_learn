@@ -58,57 +58,71 @@
     subfig-head[(b) DecoderBlock #text(weight: "regular")[（$times 4$）]]
     align(center, diagram(
       ..flow,
-      frame(<bself_f>, 3.43, 1.60, 3.70, 0.98, kind: "dec"),
-      glabel(<bself_g>, 3.43, 0.88, [因果自注意力（$4$ 头）], kind: "dec", size: 5.4pt),
-      frame(<bcross_f>, 8.15, 1.60, 3.74, 0.98, kind: "dec"),
-      glabel(<bcross_g>, 8.15, 0.88, [交叉注意力（$4$ 头）], kind: "dec", size: 5.4pt),
-      frame(<bffn_f>, 12.64, 1.60, 3.24, 0.98, kind: "dec"),
-      glabel(<bffn_g>, 12.64, 0.88, [FFN], kind: "dec", size: 5.4pt),
+      frame(<bcross_f>, 3.055, 1.60, 3.10, 0.98, kind: "dec"),
+      glabel(<bcross_g>, 3.055, 0.88, [交叉注意力（$4$ 头）], kind: "dec", size: 5.4pt),
+      frame(<bffnc_f>, 6.685, 1.60, 2.60, 0.98, kind: "dec"),
+      glabel(<bffnc_g>, 6.685, 0.88, [前馈网络（交叉注意力）], kind: "dec", size: 5.4pt),
+      frame(<bself_f>, 10.315, 1.60, 3.10, 0.98, kind: "dec"),
+      glabel(<bself_g>, 10.315, 0.88, [因果自注意力（$4$ 头）], kind: "dec", size: 5.4pt),
+      frame(<bffns_f>, 13.945, 1.60, 2.60, 0.98, kind: "dec"),
+      glabel(<bffns_g>, 13.945, 0.88, [前馈网络（自注意力）], kind: "dec", size: 5.4pt),
 
-      tensor(<bin>, 0.65, 1.60, 1.60, [$q$], shape: [$B times N times d$], kind: "data", h: 0.70, size: 5.9pt, shape-size: 4.2pt),
-      op(<bqkv1>, 2.23, 1.60, 0.98, 0.70, [QKV], sub: [$d -> 3d$], kind: "dec", title-size: 5.6pt, sub-size: 4.1pt),
-      attn-box(<bself>, 3.46, 1.60, 1.16, 0.70, kind: "dec", mask: "causal", label: [Attn], mask-c: 0.068),
-      op(<bproj1>, 4.66, 1.60, 0.92, 0.70, [Proj], sub: [$d -> d$], kind: "dec", title-size: 5.6pt, sub-size: 4.1pt),
-      plus(<badd1>, 5.78, 1.60, d: 0.36),
-      op(<bqproj>, 6.94, 1.60, 1.00, 0.70, [Q Proj], sub: [$d -> d$], kind: "dec", title-size: 5.5pt, sub-size: 4.1pt),
-      attn-box(<bcross>, 8.19, 1.60, 1.18, 0.70, kind: "dec", mask: "full", label: [Cross], mask-c: 0.068),
-      op(<boproj>, 9.40, 1.60, 0.92, 0.70, [Proj], sub: [$d -> d$], kind: "dec", title-size: 5.6pt, sub-size: 4.1pt),
-      plus(<badd2>, 10.52, 1.60, d: 0.36),
-      op(<blin1>, 11.65, 1.60, 0.94, 0.70, [Linear], sub: [$d -> 4d$], kind: "dec", title-size: 5.4pt, sub-size: 4.1pt),
-      op(<bsilu>, 12.64, 1.60, 0.72, 0.70, [SiLU], kind: "dec", title-size: 5.4pt),
-      op(<blin2>, 13.63, 1.60, 0.94, 0.70, [Linear], sub: [$4d -> d$], kind: "dec", title-size: 5.4pt, sub-size: 4.1pt),
-      plus(<badd3>, 14.72, 1.60, d: 0.36),
-      tensor(<bout>, 15.99, 1.60, 1.60, [$q'$], shape: [$B times N times d$], kind: "data", h: 0.70, size: 5.9pt, shape-size: 4.2pt),
+      tensor(<bin>, 0.69, 1.60, 1.15, [$q$], shape: [$B times N times d$], kind: "data", h: 0.70, size: 5.9pt, shape-size: 4.2pt),
+      op(<bqproj>, 2.055, 1.60, 0.82, 0.70, [Q Proj], sub: [$d -> d$], kind: "dec", title-size: 5.2pt, sub-size: 3.9pt),
+      attn-box(<bcross>, 3.045, 1.60, 0.96, 0.70, kind: "dec", mask: "full", label: [Cross], mask-c: 0.060),
+      op(<boproj>, 4.035, 1.60, 0.82, 0.70, [Proj], sub: [$d -> d$], kind: "dec", title-size: 5.4pt, sub-size: 4.0pt),
+      plus(<badd1>, 4.995, 1.60, d: 0.30),
+      op(<blin1>, 5.925, 1.60, 0.76, 0.70, [Linear], sub: [$d -> 4d$], kind: "dec", title-size: 5.2pt, sub-size: 3.9pt),
+      op(<bsilu>, 6.685, 1.60, 0.52, 0.70, [SiLU], kind: "dec", title-size: 5.2pt),
+      op(<blin2>, 7.445, 1.60, 0.76, 0.70, [Linear], sub: [$4d -> d$], kind: "dec", title-size: 5.2pt, sub-size: 3.9pt),
+      plus(<badd2>, 8.375, 1.60, d: 0.30),
+      op(<bqkv1>, 9.315, 1.60, 0.82, 0.70, [QKV], sub: [$d -> 3d$], kind: "dec", title-size: 5.4pt, sub-size: 4.0pt),
+      attn-box(<bself>, 10.305, 1.60, 0.96, 0.70, kind: "dec", mask: "causal", label: [Attn], mask-c: 0.060),
+      op(<bproj1>, 11.295, 1.60, 0.82, 0.70, [Proj], sub: [$d -> d$], kind: "dec", title-size: 5.4pt, sub-size: 4.0pt),
+      plus(<badd3>, 12.255, 1.60, d: 0.30),
+      op(<blin3>, 13.185, 1.60, 0.76, 0.70, [Linear], sub: [$d -> 4d$], kind: "dec", title-size: 5.2pt, sub-size: 3.9pt),
+      op(<bsilu2>, 13.945, 1.60, 0.52, 0.70, [SiLU], kind: "dec", title-size: 5.2pt),
+      op(<blin4>, 14.705, 1.60, 0.76, 0.70, [Linear], sub: [$4d -> d$], kind: "dec", title-size: 5.2pt, sub-size: 3.9pt),
+      plus(<badd4>, 15.635, 1.60, d: 0.30),
+      tensor(<bout>, 16.60, 1.60, 1.15, [$q'$], shape: [$B times N times d$], kind: "data", h: 0.70, size: 5.9pt, shape-size: 4.2pt),
 
-      // memory 支路
-      tensor(<bmem>, 6.25, 2.95, 1.88, [$"memory"$], shape: [$M_x \/ M_z$], kind: "lat", h: 0.64, size: 5.3pt, shape-size: 4.2pt),
-      op(<bkv>, 8.19, 2.95, 1.02, 0.62, [KV Proj], sub: [$d -> 2d$], kind: "dec", title-size: 5.3pt, sub-size: 4.05pt),
+      // memory 支路：人类解码读 z (d_z)，潜向量提取读 memory_x (d)，KV 投影输入宽度随记忆维度
+      tensor(<bmem>, 1.105, 2.95, 1.88, [$"memory"$], shape: [$M_x \/ z$], kind: "lat", h: 0.64, size: 5.3pt, shape-size: 4.2pt),
+      op(<bkv>, 3.045, 2.95, 1.02, 0.62, [KV Proj], sub: [$d_m -> 2d$], kind: "dec", title-size: 5.3pt, sub-size: 4.05pt),
 
-      edge(<bin.east>, <bqkv1.west>, "->"),
-      edge(<bqkv1.east>, <bself.west>, "->"),
-      edge(<bself.east>, <bproj1.west>, "->"),
-      edge(<bproj1.east>, <badd1.west>, "->"),
-      edge(<badd1.east>, <bqproj.west>, "->"),
+      edge(<bin.east>, <bqproj.west>, "->"),
       edge(<bqproj.east>, <bcross.west>, "->"),
       edge(<bcross.east>, <boproj.west>, "->"),
-      edge(<boproj.east>, <badd2.west>, "->"),
-      edge(<badd2.east>, <blin1.west>, "->"),
+      edge(<boproj.east>, <badd1.west>, "->"),
+      edge(<badd1.east>, <blin1.west>, "->"),
       edge(<blin1.east>, <bsilu.west>, "->"),
       edge(<bsilu.east>, <blin2.west>, "->"),
-      edge(<blin2.east>, <badd3.west>, "->"),
-      edge(<badd3.east>, <bout.west>, "->"),
+      edge(<blin2.east>, <badd2.west>, "->"),
+      edge(<badd2.east>, <bqkv1.west>, "->"),
+      edge(<bqkv1.east>, <bself.west>, "->"),
+      edge(<bself.east>, <bproj1.west>, "->"),
+      edge(<bproj1.east>, <badd3.west>, "->"),
+      edge(<badd3.east>, <blin3.west>, "->"),
+      edge(<blin3.east>, <bsilu2.west>, "->"),
+      edge(<bsilu2.east>, <blin4.west>, "->"),
+      edge(<blin4.east>, <badd4.west>, "->"),
+      edge(<badd4.east>, <bout.west>, "->"),
       edge(<bmem.east>, <bkv.west>, "->"),
       edge(<bkv.north>, <bcross.south>, "->", label: [$K, V$], label-pos: 0.50),
 
-      // 残差 1：q 绕过自注意力（下）
-      edge(<bin.south>, p(0.65, 2.38), p(5.78, 2.38), <badd1.south>, "->", stroke: res-stroke, mark-scale: 58%, label: [$q$], label-pos: 0.24),
-      // 残差 2：q1 绕过交叉注意力（上）
-      edge(<badd1.north>, p(5.78, 0.62), p(10.52, 0.62), <badd2.north>, "->", stroke: res-stroke, mark-scale: 58%, label: [$q_1$], label-pos: 0.22),
-      // 残差 3：q2 绕过 FFN（上，更高）
-      edge(<badd2.north>, p(10.52, 0.36), p(14.72, 0.36), <badd3.north>, "->", stroke: res-stroke, mark-scale: 58%, label: [$q_2$], label-pos: 0.50),
+      // 残差 1：q 绕过交叉注意力（上）
+      edge(<bin.north>, p(0.69, 0.62), p(4.995, 0.62), <badd1.north>, "->", stroke: res-stroke, mark-scale: 58%, label: [$q$], label-pos: 0.24),
+      // 残差 2：q1 绕过交叉注意力后的 FFN（上，更高）
+      edge(<badd1.north>, p(4.995, 0.36), p(8.375, 0.36), <badd2.north>, "->", stroke: res-stroke, mark-scale: 58%, label: [$q_1$], label-pos: 0.22),
+      // 残差 3：q2 绕过自注意力（下）
+      edge(<badd2.south>, p(8.375, 2.58), p(12.255, 2.58), <badd3.south>, "->", stroke: res-stroke, mark-scale: 58%, label: [$q_2$], label-pos: 0.50),
+      // 与 memory 支路保持间距：memory 框位于左侧，q2 走线在其上方通过
+      // 残差 4：q3 绕过自注意力后的 FFN（上）
+      edge(<badd3.north>, p(12.255, 0.36), p(15.635, 0.36), <badd4.north>, "->", stroke: res-stroke, mark-scale: 58%, label: [$q_3$], label-pos: 0.50),
     ))
     align(center, text(size: 5.95pt, fill: muted)[
-      $q_1 = q + "Self"(q), quad q_2 = q_1 + "Cross"(q_1, "memory"), quad q' = q_2 + "FFN"(q_2)$
+      $q_1 = q + "Cross"(q, "memory"), quad q_2 = q_1 + "FFN"_"cross"(q_1), quad q_3 = q_2 + "Self"(q_2), quad q' = q_3 + "FFN"_"self"(q_3)$ \
+      潜向量提取：$d = d_z$、$d_m = d$（$"memory"_x$）；人类解码：$d = d$、$d_m = d_z$（$z$）
     ])
     v(0.22cm)
 

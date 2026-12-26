@@ -33,16 +33,14 @@
 
       // ================= 顶部：位置嵌入与潜查询 =================
       op(<hspos>, 4.04, 1.02, 1.98, 0.66, [human_source_position], sub: [Embedding], kind: "tok", title-size: 4.2pt, sub-size: 3.3pt),
-      op(<effpos>, 8.65, 1.02, 1.56, 0.66, [efficient_position], sub: [Embedding], kind: "lat", title-size: 3.9pt, sub-size: 3.3pt),
-      op(<lqproj>, 10.40, 1.02, 1.52, 0.66, [latent_query_proj], sub: [$d_z -> d$], kind: "lat", title-size: 3.9pt, sub-size: 3.3pt),
+      op(<effpos>, 8.65, 1.02, 1.56, 0.66, [efficient_position], sub: [Embedding $d_z$], kind: "lat", title-size: 3.9pt, sub-size: 3.3pt),
 
-      // ================= 第一行：源编码 → 潜向量提取 → 投影 =================
+      // ================= 第一行：源编码 → 潜向量提取（d_z）→ 归一化 =================
       tensor(<x>, 0.92, 2.44, 1.04, [$x$], shape: [$B times T$], kind: "data", h: 0.64),
       op(<embed>, 2.66, 2.44, 1.74, 0.84, [human_embedding †], sub: [$V times d$], kind: "tok", title-size: 4.5pt, sub-size: 3.4pt),
       plus(<add>, 3.96, 2.44, d: 0.34),
       ..stack-block(<enc>, 5.56, 2.44, 1.84, 1.28, [Bidirectional #linebreak() AttentionBlock], kind: "enc", count: 2, mask: "full", title-size: 4.8pt, badge-size: 4.0pt, badge: [encoder_blocks × 2]),
-      ..stack-block(<ext>, 8.20, 2.44, 2.00, 1.28, [DecoderBlock], kind: "dec", count: 4, mask: "causal", title-size: 5.4pt, badge-size: 4.0pt, badge: [decoder_blocks × 4]),
-      op(<lproj>, 10.90, 2.44, 1.06, 0.84, [latent_proj], sub: [$d -> d_z$], kind: "lat", title-size: 4.2pt, sub-size: 3.3pt),
+      ..stack-block(<ext>, 8.20, 2.44, 2.00, 1.28, [DecoderBlock], kind: "dec", count: 4, mask: "causal", title-size: 5.4pt, badge-size: 3.5pt, badge: [latent_decoder_blocks × 4]),
       op(<lnorm>, 12.85, 2.44, 1.10, 0.84, [latent_norm], sub: [LayerNorm], kind: "lat", title-size: 4.2pt, sub-size: 3.3pt),
       tensor(<z>, 14.95, 2.44, 1.48, [$z$], shape: [$B times L times d_z$], kind: "lat", h: 0.64, shape-size: 3.4pt),
 
@@ -51,12 +49,10 @@
       edge(<embed.east>, <add.west>, "->"),
       edge(<add.east>, <enc.west>, "->"),
       edge(<enc.east>, <ext.west>, "->", label: [$"memory_x"$], label-size: 4.0pt, label-pos: 0.52),
-      edge(<ext.east>, <lproj.west>, "->", label: [$"latent_hidden"$], label-size: 3.8pt, label-pos: 0.55),
-      edge(<lproj.east>, <lnorm.west>, "->"),
+      edge(<ext.east>, <lnorm.west>, "->", label: [$"latent_hidden"$], label-size: 3.8pt, label-pos: 0.55),
       edge(<lnorm.east>, <z.west>, "->"),
-      edge(<effpos.east>, <lqproj.west>, "->"),
-      edge(<lqproj.south>, p(10.40, 1.60), p(8.20, 1.60), <ext.north>, "->"),
-      sym(<lq_lbl>, 9.45, 1.47, [$"latent_queries"$], size: 3.5pt, weight: "regular"),
+      edge(<effpos.south>, p(8.65, 1.60), p(8.20, 1.60), <ext.north>, "->"),
+      sym(<lq_lbl>, 9.55, 1.47, [$"latent_queries"$], size: 3.5pt, weight: "regular"),
 
       // ================= 第二行右：stop_head / hazard_prefix =================
       glabel(<gl_stop>, 11.60, 4.58, [#raw("stop_head / hazard_prefix")], kind: "lat", size: 5.4pt),
@@ -115,32 +111,21 @@
       // 先验辅助输入（虚线）
       edge(<jz2>, p(1.80, 3.54), <inputs.north>, "->", dash: "dashed", stroke: 0.52pt + palette.pri.stroke, crossing: true),
       sym(<lz_prior>, 4.50, 3.42, [$z$], size: 4.2pt, fill: palette.pri.stroke),
-      // 主潜向量干线：右缘绕行
-      edge(<jz2>, p(17.30, 3.54), p(17.30, 8.50), <enorm.east>, "->"),
+      // 主潜向量干线：右缘绕行到重建阶段，z 直接作为交叉注意力记忆
+      edge(<jz2>, p(17.30, 3.54), p(17.30, 8.50), <kvproj.east>, "->"),
+      sym(<lz_dec>, 13.80, 8.36, [$z$], size: 4.2pt, fill: palette.lat.stroke),
 
       // ================= 软前缀总线 =================
-      edge(<jm>, p(14.36, 7.26), p(10.55, 7.26), <mul.north>, "->", crossing: true),
-      sym(<lsp>, 13.10, 7.15, [soft_prefix], size: 3.4pt),
-      edge(<jm>, p(14.36, 7.50), p(12.00, 7.50), <memenc.north>, "->", crossing: true),
-      sym(<lsp2>, 13.20, 7.39, [mask = soft_prefix], size: 2.8pt),
       edge(<jm>, p(14.36, 7.74), p(7.95, 7.74), <dec.north>, "->", crossing: true),
       sym(<lsp3>, 5.60, 7.62, [cross_key_mask = soft_prefix], size: 2.9pt),
 
-      // ================= 第三行：记忆投影 → 编码 → 门控 → 解码 → 输出 =================
-      op(<enorm>, 16.45, 8.50, 1.35, 0.84, [efficient_norm], sub: [LayerNorm #linebreak() $+$ efficient_position], kind: "lat", title-size: 3.8pt, sub-size: 2.7pt),
-      op(<e2h>, 14.85, 8.50, 1.55, 0.84, [efficient_to_human], sub: [Linear $d_z -> d$], kind: "lat", title-size: 3.8pt, sub-size: 3.1pt),
-      ..stack-block(<memenc>, 12.00, 8.50, 1.90, 1.24, [Bidirectional #linebreak() AttentionBlock], kind: "enc", count: 2, mask: "soft-prefix", title-size: 5.0pt, badge-size: 4.0pt, badge: [encoder_blocks × 2]),
-      mul(<mul>, 10.55, 8.50, d: 0.38),
-      tensor(<memory_z>, 9.66, 8.50, 0.98, [memory_z], shape: [$B times L times d$], kind: "enc", h: 0.60, size: 3.9pt, shape-size: 3.1pt),
+      // ================= 第三行：z 直接 KV 投影 → 解码 → 输出 =================
+      op(<kvproj>, 10.10, 8.50, 1.40, 0.84, [KV Proj], sub: [$d_z -> 2d$], kind: "dec", title-size: 4.4pt, sub-size: 3.3pt),
       ..stack-block(<dec>, 7.95, 8.50, 2.00, 1.24, [DecoderBlock], kind: "dec", count: 4, mask: "causal", title-size: 5.4pt, badge-size: 4.0pt, badge: [decoder_blocks × 4]),
       op(<unembed>, 5.25, 8.50, 1.72, 0.84, [human_unembed †], sub: [Linear $d -> V$], kind: "tok", title-size: 4.4pt, sub-size: 3.3pt),
       tensor(<logits>, 2.65, 8.50, 2.00, [logits], shape: [$B times (T+1) times V$], kind: "data", h: 0.70, size: 4.8pt, shape-size: 3.5pt),
 
-      edge(<enorm.west>, <e2h.east>, "->"),
-      edge(<e2h.west>, <memenc.east>, "->", label: [efficient_emb], label-size: 3.8pt, label-pos: 0.50),
-      edge(<memenc.west>, <mul.east>, "->"),
-      edge(<mul.west>, <memory_z.east>, "->"),
-      edge(<memory_z.west>, <dec.east>, "->"),
+      edge(<kvproj.west>, <dec.east>, "->"),
       edge(<dec.west>, <unembed.east>, "->", label: [hidden], label-size: 3.8pt, label-pos: 0.50),
       edge(<unembed.west>, <logits.east>, "->"),
 

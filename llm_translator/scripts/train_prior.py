@@ -11,7 +11,7 @@ from shared.paths import DATA_BUFFER, PROJECT_ROOT
 from .. import EfficientPrior, LLMTranslatorModel
 from ..training import prior_losses
 
-CACHE_VERSION: int = 2
+CACHE_VERSION: int = 3
 
 
 def parse_args() -> argparse.Namespace:
@@ -70,6 +70,7 @@ def load_codec(path: Path) -> LLMTranslatorModel:
         or hasattr(model, "direction_embedding")
         or not hasattr(model, "eos_id")
         or not hasattr(model, "latent_dim")
+        or not hasattr(model, "latent_decoder_blocks")
     ):
         raise RuntimeError("checkpoint 与当前结构不兼容，请重新训练")
     return model
@@ -84,7 +85,7 @@ def make_source_batch(
             span = entry[-block_size:]
         else:
             pad = torch.full((block_size - entry.size(0),), pad_id, dtype=entry.dtype)
-            span = torch.cat([pad, entry])
+            span = torch.cat([entry, pad])
         rows.append(span)
     return torch.stack(rows).long()
 
