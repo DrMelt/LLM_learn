@@ -30,6 +30,16 @@ class TranslatorTrainingMixin(LLM_ModelBase):
     prob_mask_strength_warmup_iters: int = 0
     # 批内变长采样的长度桶宽；0 表示每个样本独立采样（批内最大长度对齐）
     length_bucket_size: int = 32
+    # 是否在训练前向使用 BF16 autocast；参数、梯度与评估保持 FP32
+    use_bf16: bool = False
+
+    def _autocast_context(self, device: torch.device) -> torch.autocast:
+        """训练前向的 autocast 上下文：启用 BF16 时自动切换精度，关闭时保持 FP32。"""
+        return torch.autocast(
+            device_type=device.type,
+            dtype=torch.bfloat16,
+            enabled=self.use_bf16,
+        )
 
     def _effective_length_price(self) -> float:
         """当前训练步使用的长度价格：线性预热，评估时始终使用目标价格。"""
@@ -284,7 +294,8 @@ class TranslatorTrainingMixin(LLM_ModelBase):
                 eos_id=self.eos_id,
                 lengths=lengths,
             )
-            _, loss = self(xb, yb, has_padding=has_padding)
+            with self._autocast_context(xb.device):
+                _, loss = self(xb, yb, has_padding=has_padding)
             assert loss is not None
             for name, value in self.last_loss_metrics.items():
                 if isinstance(value, torch.Tensor):

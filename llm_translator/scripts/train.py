@@ -8,9 +8,16 @@ from rich.text import Text
 
 from shared import model_env
 from shared.data import CharacterMapper
+from shared.device import DEVICE
 from shared.paths import DATA_BUFFER, PROJECT_ROOT
 
 from .. import LLMTranslatorModel
+
+
+def _bf16_supported(device: torch.device) -> bool:
+    if device.type == "cuda":
+        return torch.cuda.is_bf16_supported()
+    return torch.amp.is_autocast_available(device.type)
 
 
 def parse_args() -> argparse.Namespace:
@@ -84,6 +91,11 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--model-dir", type=Path, default=None, help="模型保存/加载目录"
     )
+    parser.add_argument(
+        "--bf16",
+        action="store_true",
+        help="启用 BF16 混合精度（autocast）加速训练，参数、梯度与评估保持 FP32",
+    )
     args = parser.parse_args()
 
     normal_defaults = {
@@ -141,6 +153,8 @@ def parse_args() -> argparse.Namespace:
         parser.error(
             "--prob-mask-strength 与 --prob-mask-strength-warmup-iters 不能为负"
         )
+    if args.bf16 and not _bf16_supported(DEVICE):
+        parser.error(f"--bf16 需要设备支持 BF16 autocast，当前设备: {DEVICE}")
 
     if args.model_dir is None:
         dir_name = "model_quick" if args.quick else "model"
@@ -195,6 +209,7 @@ def _print_launch_info(args: argparse.Namespace, train_env: model_env.TrainEnv) 
         )
     device_rows.extend(
         [
+            ("precision", "bf16 (autocast)" if args.bf16 else "fp32"),
             ("model_dir", str(args.model_dir)),
             ("log_dir", str(args.log_dir)),
         ]
@@ -357,6 +372,7 @@ def train() -> None:
         args.prob_mask_strength_warmup_iters
     )
     train_env.model.length_bucket_size = args.length_bucket_size
+    train_env.model.use_bf16 = args.bf16
     train_env.model_summary(input_size=(1, args.max_data_len))
 
     train_env.setup_optimizers(
