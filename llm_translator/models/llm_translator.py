@@ -18,6 +18,9 @@ class LLMTranslatorModel(TranslatorTrainingMixin):
     人类语言侧（嵌入、源编码器、人类解码器）使用 ``n_embd`` 维度；
     高效向量与潜向量提取解码器使用 ``latent_dim`` 维度，两侧之间不做维度投影。
     潜查询直接取 ``efficient_position``，人类解码器交叉注意力直接读取 ``z``。
+    ``head_dim`` 与 ``latent_head_dim`` 显式指定两侧每头维度，不从隐层宽度派生；
+    ``latent_head_dim`` 缺省时与 ``head_dim`` 相同。``num_q_heads`` 为 query 头数，
+    ``num_kv_heads`` 为 key/value 头数，二者缺省时相等以退化为标准 MHA。
     """
 
     def __init__(
@@ -25,7 +28,9 @@ class LLMTranslatorModel(TranslatorTrainingMixin):
         vocab_map: CharacterMapper,
         n_embd: int,
         latent_dim: int,
-        head_nums: int,
+        num_q_heads: int,
+        num_kv_heads: int | None,
+        head_dim: int,
         n_layer_encode: int,
         n_layer_decode: int,
         max_latent_len: int,
@@ -42,15 +47,25 @@ class LLMTranslatorModel(TranslatorTrainingMixin):
         prior_mse_weight: float = 0.1,
         prior_stop_weight: float = 0.1,
         prob_mask_strength: float = 1.0,
+        latent_head_dim: int | None = None,
     ):
         super().__init__(
             vocab_map=vocab_map,
             out_nums=max_data_len,  # 自编码目标长度上限，兼容基类接口
         )
+        resolved_num_kv_heads = (
+            num_q_heads if num_kv_heads is None else num_kv_heads
+        )
+        resolved_latent_head_dim = (
+            head_dim if latent_head_dim is None else latent_head_dim
+        )
         self._validate_config(
             n_embd=n_embd,
             latent_dim=latent_dim,
-            head_nums=head_nums,
+            num_q_heads=num_q_heads,
+            num_kv_heads=resolved_num_kv_heads,
+            head_dim=head_dim,
+            latent_head_dim=resolved_latent_head_dim,
             max_latent_len=max_latent_len,
             max_data_len=max_data_len,
             stop_threshold=stop_threshold,
@@ -65,6 +80,10 @@ class LLMTranslatorModel(TranslatorTrainingMixin):
 
         self.n_embd: int = n_embd
         self.latent_dim: int = latent_dim
+        self.num_q_heads: int = num_q_heads
+        self.num_kv_heads: int = resolved_num_kv_heads
+        self.head_dim: int = head_dim
+        self.latent_head_dim: int = resolved_latent_head_dim
         self.max_latent_len: int = max_latent_len
         self.max_data_len: int = max_data_len
         self.stop_threshold: float = stop_threshold
@@ -94,12 +113,14 @@ class LLMTranslatorModel(TranslatorTrainingMixin):
         )
         self.start_embedding: nn.Parameter = nn.Parameter(torch.empty(n_embd))
 
+        # 人类语言侧每头维度为 head_dim，潜向量侧为 latent_head_dim
         self.encoder_blocks: nn.ModuleList = nn.ModuleList(
             [
                 module.BidirectionalAttentionBlock(
                     n_embd=n_embd,
-                    n_head=head_nums,
-                    head_size=n_embd // head_nums,
+                    num_q_heads=num_q_heads,
+                    num_kv_heads=resolved_num_kv_heads,
+                    head_dim=head_dim,
                 )
                 for _ in range(n_layer_encode)
             ]
@@ -109,7 +130,9 @@ class LLMTranslatorModel(TranslatorTrainingMixin):
             [
                 module.DecoderBlock(
                     n_embd=latent_dim,
-                    n_head=head_nums,
+                    num_q_heads=num_q_heads,
+                    num_kv_heads=resolved_num_kv_heads,
+                    head_dim=resolved_latent_head_dim,
                     memory_dim=n_embd,
                 )
                 for _ in range(n_layer_decode)
@@ -120,7 +143,9 @@ class LLMTranslatorModel(TranslatorTrainingMixin):
             [
                 module.DecoderBlock(
                     n_embd=n_embd,
-                    n_head=head_nums,
+                    num_q_heads=num_q_heads,
+                    num_kv_heads=resolved_num_kv_heads,
+                    head_dim=head_dim,
                     memory_dim=latent_dim,
                 )
                 for _ in range(n_layer_decode)
@@ -142,7 +167,9 @@ class LLMTranslatorModel(TranslatorTrainingMixin):
         nn.init.constant_(self.stop_head.bias, -5.0)
         self.prior: EfficientPrior = EfficientPrior(
             n_embd=latent_dim,
-            head_nums=head_nums,
+            num_q_heads=num_q_heads,
+            num_kv_heads=resolved_num_kv_heads,
+            head_dim=resolved_latent_head_dim,
             n_layer=prior_n_layer,
             max_latent_len=max_latent_len,
         )
@@ -152,7 +179,10 @@ class LLMTranslatorModel(TranslatorTrainingMixin):
         *,
         n_embd: int,
         latent_dim: int,
-        head_nums: int,
+        num_q_heads: int,
+        num_kv_heads: int,
+        head_dim: int,
+        latent_head_dim: int,
         max_latent_len: int,
         max_data_len: int,
         stop_threshold: float,
@@ -162,10 +192,12 @@ class LLMTranslatorModel(TranslatorTrainingMixin):
         prior_mse_weight: float,
         prior_stop_weight: float,
     ) -> None:
-        if n_embd % head_nums != 0:
-            raise ValueError("n_embd 必须能被 head_nums 整除")
-        if latent_dim % head_nums != 0:
-            raise ValueError("latent_dim 必须能被 head_nums 整除")
+        if num_q_heads < 1 or num_kv_heads < 1 or head_dim < 1 or latent_head_dim < 1:
+            raise ValueError(
+                "num_q_heads、num_kv_heads、head_dim 与 latent_head_dim 必须大于 0"
+            )
+        if num_q_heads % num_kv_heads != 0:
+            raise ValueError("num_q_heads 必须能被 num_kv_heads 整除")
         if max_latent_len < 1 or max_data_len < 2:
             raise ValueError("max_latent_len 必须大于 0，max_data_len 必须大于 1")
         if not 0.0 < stop_threshold < 1.0:

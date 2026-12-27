@@ -52,6 +52,18 @@ def _match_mask_dtype(
     return attn_mask.to(dtype=dtype)
 
 
+def _validate_head_config(
+    num_q_heads: int,
+    num_kv_heads: int,
+    head_dim: int,
+) -> None:
+    """校验 query 头数、kv 头数与每头维度，要求 q 头数能被 kv 头数整除。"""
+    if num_q_heads < 1 or num_kv_heads < 1 or head_dim < 1:
+        raise ValueError("num_q_heads、num_kv_heads 与 head_dim 必须大于 0")
+    if num_q_heads % num_kv_heads != 0:
+        raise ValueError("num_q_heads 必须能被 num_kv_heads 整除")
+
+
 class CrossAttentionHead(nn.Module):
     """序列 a 直接作为 key 与 value 的单头跨序列注意力。"""
 
@@ -70,9 +82,9 @@ class CrossAttentionHead(nn.Module):
         return out
 
 
-def _split_heads(t: torch.Tensor, num_heads: int, head_size: int) -> torch.Tensor:
+def _split_heads(t: torch.Tensor, num_heads: int, head_dim: int) -> torch.Tensor:
     B, T, _ = t.shape
-    return t.view(B, T, num_heads, head_size).transpose(1, 2)
+    return t.view(B, T, num_heads, head_dim).transpose(1, 2)
 
 
 def _merge_heads(t: torch.Tensor) -> torch.Tensor:
@@ -81,15 +93,33 @@ def _merge_heads(t: torch.Tensor) -> torch.Tensor:
 
 
 class CausalSelfAttention(nn.Module):
-    """带因果掩码的多头自注意力：qkv 融合为单次投影，多头一次 SDPA 完成。"""
+    """带因果掩码的多头自注意力：qkv 融合为单次投影，多头一次 SDPA 完成。
 
-    def __init__(self, num_heads: int, head_size: int, n_embd: int):
+    ``num_q_heads`` 为 query 头数，``num_kv_heads`` 为 key/value 头数；
+    q 头数须能被 kv 头数整除以支持 GQA，二者相等时退化为标准 MHA。
+    """
+
+    def __init__(
+        self,
+        num_q_heads: int,
+        num_kv_heads: int,
+        head_dim: int,
+        n_embd: int,
+    ):
         super().__init__()
-        self.num_heads = num_heads
-        self.head_size = head_size
-        self.inner_dim = num_heads * head_size
-        self.qkv_projection = nn.Linear(n_embd, 3 * self.inner_dim, bias=False)
-        self.output_projection = nn.Linear(self.inner_dim, n_embd, bias=False)
+        _validate_head_config(num_q_heads, num_kv_heads, head_dim)
+        self.num_q_heads = num_q_heads
+        self.num_kv_heads = num_kv_heads
+        self.head_dim = head_dim
+        self.q_dim = num_q_heads * head_dim
+        self.kv_dim = num_kv_heads * head_dim
+        self.qkv_projection = nn.Linear(
+            n_embd,
+            self.q_dim + 2 * self.kv_dim,
+            bias=False,
+        )
+        self.output_projection = nn.Linear(self.q_dim, n_embd, bias=False)
+        self._enable_gqa = num_q_heads != num_kv_heads
 
     def forward(
         self,
@@ -101,10 +131,13 @@ class CausalSelfAttention(nn.Module):
     ) -> torch.Tensor:
         """``attn_mask`` 为 SDPA 原生掩码，``key_mask`` 为逐键布尔或概率掩码。"""
         T = x.shape[1]
-        q, k, v = self.qkv_projection(x).split(self.inner_dim, dim=-1)
-        q = _split_heads(q, self.num_heads, self.head_size)
-        k = _split_heads(k, self.num_heads, self.head_size)
-        v = _split_heads(v, self.num_heads, self.head_size)
+        q, k, v = self.qkv_projection(x).split(
+            (self.q_dim, self.kv_dim, self.kv_dim),
+            dim=-1,
+        )
+        q = _split_heads(q, self.num_q_heads, self.head_dim)
+        k = _split_heads(k, self.num_kv_heads, self.head_dim)
+        v = _split_heads(v, self.num_kv_heads, self.head_dim)
         attn_mask = _match_mask_dtype(
             _resolve_attn_mask(attn_mask, key_mask, key_mask_strength),
             q.dtype,
@@ -117,7 +150,12 @@ class CausalSelfAttention(nn.Module):
                 attn_mask = attn_mask + causal_mask
             is_causal = False
         out = F.scaled_dot_product_attention(
-            q, k, v, attn_mask=attn_mask, is_causal=is_causal
+            q,
+            k,
+            v,
+            attn_mask=attn_mask,
+            is_causal=is_causal,
+            enable_gqa=self._enable_gqa,
         )
         return self.output_projection(_merge_heads(out))
 
@@ -130,10 +168,13 @@ class CausalSelfAttention(nn.Module):
         key_mask_strength: float = 1.0,
     ) -> tuple[torch.Tensor, tuple[torch.Tensor, torch.Tensor]]:
         """增量前向：x 为单个位置 (B, 1, C)，返回输出与更新后的 (k, v) 缓存。"""
-        q, k, v = self.qkv_projection(x).split(self.inner_dim, dim=-1)
-        q = _split_heads(q, self.num_heads, self.head_size)
-        k = _split_heads(k, self.num_heads, self.head_size)
-        v = _split_heads(v, self.num_heads, self.head_size)
+        q, k, v = self.qkv_projection(x).split(
+            (self.q_dim, self.kv_dim, self.kv_dim),
+            dim=-1,
+        )
+        q = _split_heads(q, self.num_q_heads, self.head_dim)
+        k = _split_heads(k, self.num_kv_heads, self.head_dim)
+        v = _split_heads(v, self.num_kv_heads, self.head_dim)
         if kv_cache is not None:
             k = torch.cat([kv_cache[0], k], dim=2)
             v = torch.cat([kv_cache[1], v], dim=2)
@@ -146,20 +187,39 @@ class CausalSelfAttention(nn.Module):
                 _resolve_attn_mask(attn_mask, key_mask, key_mask_strength),
                 q.dtype,
             ),
+            enable_gqa=self._enable_gqa,
         )
         return self.output_projection(_merge_heads(out)), (k, v)
 
 
 class BidirectionalSelfAttention(nn.Module):
-    """无因果掩码的多头自注意力，投影融合为单个 qkv 线性层。"""
+    """无因果掩码的多头自注意力，投影融合为单个 qkv 线性层。
 
-    def __init__(self, num_heads: int, head_size: int, n_embd: int):
+    ``num_q_heads`` 为 query 头数，``num_kv_heads`` 为 key/value 头数；
+    q 头数须能被 kv 头数整除以支持 GQA，二者相等时退化为标准 MHA。
+    """
+
+    def __init__(
+        self,
+        num_q_heads: int,
+        num_kv_heads: int,
+        head_dim: int,
+        n_embd: int,
+    ):
         super().__init__()
-        self.num_heads = num_heads
-        self.head_size = head_size
-        self.inner_dim = num_heads * head_size
-        self.qkv_projection = nn.Linear(n_embd, 3 * self.inner_dim, bias=False)
-        self.output_projection = nn.Linear(self.inner_dim, n_embd, bias=False)
+        _validate_head_config(num_q_heads, num_kv_heads, head_dim)
+        self.num_q_heads = num_q_heads
+        self.num_kv_heads = num_kv_heads
+        self.head_dim = head_dim
+        self.q_dim = num_q_heads * head_dim
+        self.kv_dim = num_kv_heads * head_dim
+        self.qkv_projection = nn.Linear(
+            n_embd,
+            self.q_dim + 2 * self.kv_dim,
+            bias=False,
+        )
+        self.output_projection = nn.Linear(self.q_dim, n_embd, bias=False)
+        self._enable_gqa = num_q_heads != num_kv_heads
 
     def forward(
         self,
@@ -169,10 +229,13 @@ class BidirectionalSelfAttention(nn.Module):
         key_mask_strength: float = 1.0,
     ) -> torch.Tensor:
         """``attn_mask`` 为 SDPA 原生掩码，``key_mask`` 为逐键布尔或概率掩码。"""
-        q, k, v = self.qkv_projection(x).split(self.inner_dim, dim=-1)
-        q = _split_heads(q, self.num_heads, self.head_size)
-        k = _split_heads(k, self.num_heads, self.head_size)
-        v = _split_heads(v, self.num_heads, self.head_size)
+        q, k, v = self.qkv_projection(x).split(
+            (self.q_dim, self.kv_dim, self.kv_dim),
+            dim=-1,
+        )
+        q = _split_heads(q, self.num_q_heads, self.head_dim)
+        k = _split_heads(k, self.num_kv_heads, self.head_dim)
+        v = _split_heads(v, self.num_kv_heads, self.head_dim)
         out = F.scaled_dot_product_attention(
             q,
             k,
@@ -181,27 +244,46 @@ class BidirectionalSelfAttention(nn.Module):
                 _resolve_attn_mask(attn_mask, key_mask, key_mask_strength),
                 q.dtype,
             ),
+            enable_gqa=self._enable_gqa,
         )
         return self.output_projection(_merge_heads(out))
 
 
 class CrossAttention(nn.Module):
-    """以序列 b 为 query、序列 a 为 key 与 value 的多头注意力。"""
+    """以序列 b 为 query、序列 a 为 key 与 value 的多头注意力。
 
-    def __init__(self, num_heads: int, head_size: int, a_embd: int, b_embd: int):
+    ``num_q_heads`` 为 query 头数，``num_kv_heads`` 为 key/value 头数；
+    q 头数须能被 kv 头数整除以支持 GQA，二者相等时退化为标准 MHA。
+    """
+
+    def __init__(
+        self,
+        num_q_heads: int,
+        num_kv_heads: int,
+        head_dim: int,
+        a_embd: int,
+        b_embd: int,
+    ):
         super().__init__()
-        self.num_heads = num_heads
-        self.head_size = head_size
-        self.inner_dim = num_heads * head_size
-        self.query_projection = nn.Linear(b_embd, self.inner_dim, bias=False)
-        self.key_value_projection = nn.Linear(a_embd, 2 * self.inner_dim, bias=False)
-        self.output_projection = nn.Linear(self.inner_dim, b_embd, bias=False)
+        _validate_head_config(num_q_heads, num_kv_heads, head_dim)
+        self.num_q_heads = num_q_heads
+        self.num_kv_heads = num_kv_heads
+        self.head_dim = head_dim
+        self.q_dim = num_q_heads * head_dim
+        self.kv_dim = num_kv_heads * head_dim
+        self.query_projection = nn.Linear(b_embd, self.q_dim, bias=False)
+        self.key_value_projection = nn.Linear(a_embd, 2 * self.kv_dim, bias=False)
+        self.output_projection = nn.Linear(self.q_dim, b_embd, bias=False)
+        self._enable_gqa = num_q_heads != num_kv_heads
 
     def project_key_value(self, a: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-        k, v = self.key_value_projection(a).split(self.inner_dim, dim=-1)
+        k, v = self.key_value_projection(a).split(
+            (self.kv_dim, self.kv_dim),
+            dim=-1,
+        )
         return (
-            _split_heads(k, self.num_heads, self.head_size),
-            _split_heads(v, self.num_heads, self.head_size),
+            _split_heads(k, self.num_kv_heads, self.head_dim),
+            _split_heads(v, self.num_kv_heads, self.head_dim),
         )
 
     def forward(
@@ -213,7 +295,11 @@ class CrossAttention(nn.Module):
         key_mask_strength: float = 1.0,
     ) -> torch.Tensor:
         """``attn_mask`` 为 SDPA 原生掩码，``key_mask`` 为对序列 a 的逐键掩码。"""
-        q = _split_heads(self.query_projection(b), self.num_heads, self.head_size)
+        q = _split_heads(
+            self.query_projection(b),
+            self.num_q_heads,
+            self.head_dim,
+        )
         k, v = self.project_key_value(a)
         out = F.scaled_dot_product_attention(
             q,
@@ -223,6 +309,7 @@ class CrossAttention(nn.Module):
                 _resolve_attn_mask(attn_mask, key_mask, key_mask_strength),
                 q.dtype,
             ),
+            enable_gqa=self._enable_gqa,
         )
         return self.output_projection(_merge_heads(out))
 
@@ -235,7 +322,11 @@ class CrossAttention(nn.Module):
         key_mask_strength: float = 1.0,
     ) -> torch.Tensor:
         """``attn_mask`` 为 SDPA 原生掩码，``key_mask`` 为对缓存 key 的逐键掩码。"""
-        q = _split_heads(self.query_projection(b), self.num_heads, self.head_size)
+        q = _split_heads(
+            self.query_projection(b),
+            self.num_q_heads,
+            self.head_dim,
+        )
         out = F.scaled_dot_product_attention(
             q,
             kv[0],
@@ -244,6 +335,7 @@ class CrossAttention(nn.Module):
                 _resolve_attn_mask(attn_mask, key_mask, key_mask_strength),
                 q.dtype,
             ),
+            enable_gqa=self._enable_gqa,
         )
         return self.output_projection(_merge_heads(out))
 

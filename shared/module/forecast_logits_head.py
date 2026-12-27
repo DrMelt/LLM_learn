@@ -9,7 +9,14 @@ class ForecastLogitsHead(nn.Module):
     """把 inference_vec 解码为各 forecast step 的字符分布。"""
 
     def __init__(
-        self, infer_embd_dim: int, token_dim: int, vocab_size: int, forecast_steps: int
+        self,
+        infer_embd_dim: int,
+        token_dim: int,
+        vocab_size: int,
+        forecast_steps: int,
+        num_q_heads: int,
+        num_kv_heads: int,
+        head_dim: int,
     ):
         super().__init__()
         self.forecast_steps = forecast_steps
@@ -17,8 +24,9 @@ class ForecastLogitsHead(nn.Module):
         self.step_embedding = nn.Embedding(forecast_steps, token_dim)
         # 用 ``CrossAttention`` 从 ``inference_vec`` 中抽取 forecast_steps 个输出
         self.cross_attention = CrossAttention(
-            num_heads=4,
-            head_size=infer_embd_dim // 4,
+            num_q_heads=num_q_heads,
+            num_kv_heads=num_kv_heads,
+            head_dim=head_dim,
             a_embd=infer_embd_dim,
             b_embd=token_dim,
         )

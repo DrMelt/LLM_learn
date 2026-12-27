@@ -1,13 +1,12 @@
 import argparse
 import pickle
 from pathlib import Path
-from typing import cast
 
 import torch
 from rich.cells import cell_len
 from rich.text import Text
 
-from shared import model_env, module
+from shared import model_env
 from shared.data import CharacterMapper
 from shared.device import DEVICE
 from shared.paths import DATA_BUFFER, PROJECT_ROOT
@@ -123,6 +122,30 @@ def parse_args() -> argparse.Namespace:
         help="批内变长采样的长度桶宽，0 表示逐样本独立采样",
     )
     parser.add_argument(
+        "--num-q-heads",
+        type=int,
+        default=None,
+        help="注意力 query 头数",
+    )
+    parser.add_argument(
+        "--num-kv-heads",
+        type=int,
+        default=None,
+        help="注意力 key/value 头数，缺省时与 query 头数相同",
+    )
+    parser.add_argument(
+        "--head-dim",
+        type=int,
+        default=None,
+        help="人类语言侧注意力每头维度，不通过 n_embd / num_q_heads 推导",
+    )
+    parser.add_argument(
+        "--latent-head-dim",
+        type=int,
+        default=None,
+        help="潜向量侧注意力每头维度，不通过 latent_dim / num_q_heads 推导",
+    )
+    parser.add_argument(
         "--model-dir", type=Path, default=None, help="模型保存/加载目录"
     )
     precision_group = parser.add_mutually_exclusive_group()
@@ -163,6 +186,10 @@ def parse_args() -> argparse.Namespace:
         "prob_mask_strength_warmup_iters": 0,
         "grad_log_interval": 100,
         "length_bucket_size": 32,
+        "num_q_heads": 4,
+        "num_kv_heads": 4,
+        "head_dim": 16,
+        "latent_head_dim": 32,
     }
     quick_defaults = {
         "max_steps": 20,
@@ -181,6 +208,10 @@ def parse_args() -> argparse.Namespace:
         "prob_mask_strength_warmup_iters": 0,
         "grad_log_interval": 5,
         "length_bucket_size": 32,
+        "num_q_heads": 4,
+        "num_kv_heads": 4,
+        "head_dim": 16,
+        "latent_head_dim": 32,
     }
     defaults = quick_defaults if args.quick else normal_defaults
     for key, value in defaults.items():
@@ -195,6 +226,12 @@ def parse_args() -> argparse.Namespace:
         parser.error("--grad-log-interval 不能为负")
     if args.length_bucket_size < 0:
         parser.error("--length-bucket-size 不能为负")
+    if args.num_q_heads < 1 or args.num_kv_heads < 1:
+        parser.error("--num-q-heads 与 --num-kv-heads 必须大于 0")
+    if args.num_q_heads % args.num_kv_heads != 0:
+        parser.error("--num-q-heads 必须能被 --num-kv-heads 整除")
+    if args.head_dim < 1 or args.latent_head_dim < 1:
+        parser.error("--head-dim 与 --latent-head-dim 必须大于 0")
     if args.length_price < 0 or args.length_price_warmup_iters < 0:
         parser.error("--length-price 与 --length-price-warmup-iters 不能为负")
     if args.prob_mask_strength < 0 or args.prob_mask_strength_warmup_iters < 0:
@@ -281,17 +318,16 @@ def _print_launch_info(args: argparse.Namespace, train_env: model_env.TrainEnv) 
     model = train_env.model
     model_rows: list[tuple[str, str]] = []
     if isinstance(model, LLMTranslatorModel):
-        encoder_blocks = cast(
-            list[module.BidirectionalAttentionBlock], list(model.encoder_blocks)
-        )
-        head = encoder_blocks[0].self_attention.num_heads if encoder_blocks else "-"
         model_rows.extend(
             [
                 (
                     "n_embd",
                     (
                         f"n_embd={model.n_embd}  latent_dim={model.latent_dim}  "
-                        f"head_nums={head}"
+                        f"num_q_heads={model.num_q_heads}  "
+                        f"num_kv_heads={model.num_kv_heads}  "
+                        f"head_dim={model.head_dim}  "
+                        f"latent_head_dim={model.latent_head_dim}"
                     ),
                 ),
                 (
@@ -426,7 +462,10 @@ def train() -> None:
             character_mapper,
             n_embd=64,
             latent_dim=128,
-            head_nums=4,
+            num_q_heads=args.num_q_heads,
+            num_kv_heads=args.num_kv_heads,
+            head_dim=args.head_dim,
+            latent_head_dim=args.latent_head_dim,
             n_layer_encode=4,
             n_layer_decode=2,
             max_latent_len=32,
@@ -447,6 +486,13 @@ def train() -> None:
         train_env.set_model(model)
     else:
         train_env.load_latest_model(save_dir=model_dir)
+        if isinstance(train_env.model, LLMTranslatorModel) and (
+            not hasattr(train_env.model, "head_dim")
+            or not hasattr(train_env.model, "latent_head_dim")
+            or not hasattr(train_env.model, "num_q_heads")
+            or not hasattr(train_env.model, "num_kv_heads")
+        ):
+            raise RuntimeError("checkpoint 与当前结构不兼容，请重新训练")
     assert train_env.model is not None
     train_env.model.grad_log_interval = args.grad_log_interval
     train_env.model.length_price = args.length_price

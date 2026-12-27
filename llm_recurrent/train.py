@@ -25,8 +25,9 @@ def train() -> None:
         model = LLMRecurrentModel(
             character_mapper,
             token_embd=128,
-            head_nums=4,
-            head_size=64,
+            num_q_heads=4,
+            num_kv_heads=4,
+            head_dim=64,
             n_layer=4,
             infer_vec_nums=32,
             infer_dim=256,

@@ -11,14 +11,24 @@ from .feed_forward import FeedForward
 
 
 class CausalTransformerBlock(nn.Module):
-    """Transformer 块：带因果掩码的注意力与前馈网络，二者均为残差连接。"""
+    """Transformer 块：带因果掩码的注意力与前馈网络，二者均为残差连接。
 
-    def __init__(self, n_embd: int, n_head: int):
+    ``num_q_heads`` 为 query 头数，``num_kv_heads`` 为 key/value 头数。
+    """
+
+    def __init__(
+        self,
+        n_embd: int,
+        num_q_heads: int,
+        num_kv_heads: int,
+        head_dim: int,
+    ):
         super().__init__()
 
         self.attention = CausalSelfAttention(
-            num_heads=n_head,
-            head_size=n_embd // n_head,
+            num_q_heads=num_q_heads,
+            num_kv_heads=num_kv_heads,
+            head_dim=head_dim,
             n_embd=n_embd,
         )
         self.feed_forward = FeedForward(n_embd=n_embd, active_nums=4 * n_embd)
@@ -65,12 +75,20 @@ class CausalTransformerBlock(nn.Module):
 class CrossAttentionBlock(nn.Module):
     """跨序列注意力块：用序列 a 的信息更新序列 b 的表示。"""
 
-    def __init__(self, a_embd: int, b_embd: int, n_head: int, head_size: int):
+    def __init__(
+        self,
+        a_embd: int,
+        b_embd: int,
+        num_q_heads: int,
+        num_kv_heads: int,
+        head_dim: int,
+    ):
         super().__init__()
 
         self.attention = CrossAttention(
-            num_heads=n_head,
-            head_size=head_size,
+            num_q_heads=num_q_heads,
+            num_kv_heads=num_kv_heads,
+            head_dim=head_dim,
             a_embd=a_embd,
             b_embd=b_embd,
         )
@@ -99,20 +117,31 @@ class CrossAttentionBlock(nn.Module):
 class DecoderBlock(nn.Module):
     """解码器块：交叉注意力、交叉注意力后的前馈网络、因果自注意力、自注意力后的前馈网络。
 
-    ``n_embd`` 为查询/残差宽度，``memory_dim`` 为交叉注意力记忆宽度（默认等于 ``n_embd``）。
+    ``n_embd`` 为查询/残差宽度，``num_q_heads`` 为 query 头数，
+    ``num_kv_heads`` 为 key/value 头数，``head_dim`` 为每头维度，
+    ``memory_dim`` 为交叉注意力记忆宽度（默认等于 ``n_embd``）。
     """
 
-    def __init__(self, n_embd: int, n_head: int, memory_dim: int | None = None):
+    def __init__(
+        self,
+        n_embd: int,
+        num_q_heads: int,
+        num_kv_heads: int,
+        head_dim: int,
+        memory_dim: int | None = None,
+    ):
         super().__init__()
 
         self.self_attention = CausalSelfAttention(
-            num_heads=n_head,
-            head_size=n_embd // n_head,
+            num_q_heads=num_q_heads,
+            num_kv_heads=num_kv_heads,
+            head_dim=head_dim,
             n_embd=n_embd,
         )
         self.cross_attention = CrossAttention(
-            num_heads=n_head,
-            head_size=n_embd // n_head,
+            num_q_heads=num_q_heads,
+            num_kv_heads=num_kv_heads,
+            head_dim=head_dim,
             a_embd=n_embd if memory_dim is None else memory_dim,
             b_embd=n_embd,
         )
@@ -203,12 +232,19 @@ class SingleHeadCrossAttentionBlock(nn.Module):
 class BidirectionalAttentionBlock(nn.Module):
     """无因果掩码的自注意力块。"""
 
-    def __init__(self, n_embd: int, n_head: int, head_size: int):
+    def __init__(
+        self,
+        n_embd: int,
+        num_q_heads: int,
+        num_kv_heads: int,
+        head_dim: int,
+    ):
         super().__init__()
 
         self.self_attention = BidirectionalSelfAttention(
-            num_heads=n_head,
-            head_size=head_size,
+            num_q_heads=num_q_heads,
+            num_kv_heads=num_kv_heads,
+            head_dim=head_dim,
             n_embd=n_embd,
         )
         self.feed_forward = FeedForward(n_embd=n_embd, active_nums=4 * n_embd)

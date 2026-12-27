@@ -51,6 +51,10 @@ def main() -> None:
         or not hasattr(model, "eos_id")
         or not hasattr(model, "latent_dim")
         or not hasattr(model, "latent_decoder_blocks")
+        or not hasattr(model, "head_dim")
+        or not hasattr(model, "latent_head_dim")
+        or not hasattr(model, "num_q_heads")
+        or not hasattr(model, "num_kv_heads")
     ):
         raise RuntimeError("checkpoint 与当前结构不兼容，请重新训练")
 

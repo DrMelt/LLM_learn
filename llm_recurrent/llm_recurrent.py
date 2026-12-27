@@ -13,17 +13,28 @@ from shared.module import ForgetGateProjection
 class LLMRecurrentBlock(nn.Module):
     """inference_vec 块：遗忘门控、跨序列注意力、无因果掩码自注意力依次处理 inference_vec。"""
 
-    def __init__(self, a_embd: int, b_embd: int, head_nums: int, head_size: int):
+    def __init__(
+        self,
+        a_embd: int,
+        b_embd: int,
+        num_q_heads: int,
+        num_kv_heads: int,
+        head_dim: int,
+    ):
         super().__init__()
         self.adaptive_norm = ForgetGateProjection(vec_dim=b_embd)
         self.cross_attention_block = module.CrossAttentionBlock(
             a_embd=a_embd,
             b_embd=b_embd,
-            n_head=head_nums,
-            head_size=head_size,
+            num_q_heads=num_q_heads,
+            num_kv_heads=num_kv_heads,
+            head_dim=head_dim,
         )
         self.bidirectional_attention_block = module.BidirectionalAttentionBlock(
-            n_embd=b_embd, n_head=head_nums, head_size=head_size
+            n_embd=b_embd,
+            num_q_heads=num_q_heads,
+            num_kv_heads=num_kv_heads,
+            head_dim=head_dim,
         )
 
     def forward(self, a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
@@ -35,7 +46,13 @@ class LLMRecurrentBlock(nn.Module):
 
 class LLMRecurrentBlocks(nn.Module):
     def __init__(
-        self, n_layer: int, head_nums: int, head_size: int, a_embd: int, b_embd: int
+        self,
+        n_layer: int,
+        num_q_heads: int,
+        num_kv_heads: int,
+        head_dim: int,
+        a_embd: int,
+        b_embd: int,
     ):
         super().__init__()
         self.layers = nn.ModuleList(
@@ -43,8 +60,9 @@ class LLMRecurrentBlocks(nn.Module):
                 LLMRecurrentBlock(
                     a_embd=a_embd,
                     b_embd=b_embd,
-                    head_nums=head_nums,
-                    head_size=head_size,
+                    num_q_heads=num_q_heads,
+                    num_kv_heads=num_kv_heads,
+                    head_dim=head_dim,
                 )
                 for _ in range(n_layer)
             ]
@@ -63,13 +81,15 @@ class LLMRecurrentModel(LLM_ModelBase):
         self,
         vocab_map: CharacterMapper,
         token_embd: int,
-        head_nums: int,
-        head_size: int,
+        num_q_heads: int,
+        num_kv_heads: int | None,
+        head_dim: int,
         n_layer: int,
         infer_vec_nums: int,
         infer_dim: int,
         out_nums: int,
     ):
+        num_kv_heads = num_q_heads if num_kv_heads is None else num_kv_heads
         super().__init__(
             vocab_map=vocab_map,
             out_nums=out_nums,
@@ -87,8 +107,9 @@ class LLMRecurrentModel(LLM_ModelBase):
 
         self.blocks: LLMRecurrentBlocks = LLMRecurrentBlocks(
             n_layer=n_layer,
-            head_nums=head_nums,
-            head_size=head_size,
+            num_q_heads=num_q_heads,
+            num_kv_heads=num_kv_heads,
+            head_dim=head_dim,
             a_embd=token_embd,
             b_embd=infer_dim,
         )
@@ -99,6 +120,9 @@ class LLMRecurrentModel(LLM_ModelBase):
                 token_dim=token_embd,
                 vocab_size=vocab_map.max_vocab_size,
                 forecast_steps=out_nums,
+                num_q_heads=num_q_heads,
+                num_kv_heads=num_kv_heads,
+                head_dim=head_dim,
             )
         )
 

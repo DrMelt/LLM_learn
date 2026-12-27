@@ -20,20 +20,28 @@ class GPTLanguageModel(LLM_ModelBase):
         self,
         vocab_map: CharacterMapper,
         n_embd: int,
-        n_head: int,
+        num_q_heads: int,
+        num_kv_heads: int | None,
+        head_dim: int,
         n_layer: int,
         block_size: int,
     ):
         super().__init__(vocab_map=vocab_map, out_nums=block_size)
         self.block_size: int = block_size
         self.mapper: CharacterMapper = vocab_map
+        num_kv_heads = num_q_heads if num_kv_heads is None else num_kv_heads
         # each token directly reads off the logits for the next token from a lookup table
         self.embedder: CharacterEmbedder = CharacterEmbedder(
             vocab_size=vocab_map.max_vocab_size, n_embd=n_embd
         )
         self.blocks: nn.Sequential = nn.Sequential(
             *[
-                CausalTransformerBlock(n_embd=n_embd, n_head=n_head)
+                CausalTransformerBlock(
+                    n_embd=n_embd,
+                    num_q_heads=num_q_heads,
+                    num_kv_heads=num_kv_heads,
+                    head_dim=head_dim,
+                )
                 for _ in range(n_layer)
             ]
         )
@@ -124,7 +132,9 @@ if __name__ == "__main__":
     # model = GPTLanguageModel(
     #     character_mapper,
     #     n_embd=64,
-    #     n_head=4,
+    #     num_q_heads=4,
+    #     num_kv_heads=4,
+    #     head_dim=16,
     #     n_layer=4,
     #     block_size=block_size,
     # ).to(device)

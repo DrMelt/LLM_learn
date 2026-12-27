@@ -47,6 +47,10 @@ def main() -> None:
         or not hasattr(codec, "latent_dim")
         or not hasattr(codec, "latent_decoder_blocks")
         or not hasattr(codec, "prior")
+        or not hasattr(codec, "head_dim")
+        or not hasattr(codec, "latent_head_dim")
+        or not hasattr(codec, "num_q_heads")
+        or not hasattr(codec, "num_kv_heads")
     ):
         raise RuntimeError("checkpoint 与当前结构不兼容，请重新训练")
 

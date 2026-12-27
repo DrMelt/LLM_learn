@@ -48,13 +48,26 @@ def parse_args() -> argparse.Namespace:
         help="概率掩码强度，缩放先验注意力偏置中的 log(p)",
     )
     parser.add_argument("--n-layer", type=int, default=4)
-    parser.add_argument("--head-nums", type=int, default=4)
+    parser.add_argument("--num-q-heads", type=int, default=None)
+    parser.add_argument("--num-kv-heads", type=int, default=None)
+    parser.add_argument(
+        "--head-dim",
+        type=int,
+        default=None,
+        help="每头维度，缺省时沿用 codec 的 latent_head_dim",
+    )
     parser.add_argument("--max-entries", type=int, default=0)
     parser.add_argument("--rebuild-cache", action="store_true")
     parser.add_argument("--log-interval", type=int, default=50)
     args = parser.parse_args()
     if args.mask_strength < 0:
         parser.error("--mask-strength 不能为负")
+    if args.head_dim is not None and args.head_dim < 1:
+        parser.error("--head-dim 必须大于 0")
+    if args.num_q_heads is not None and args.num_q_heads < 1:
+        parser.error("--num-q-heads 必须大于 0")
+    if args.num_kv_heads is not None and args.num_kv_heads < 1:
+        parser.error("--num-kv-heads 必须大于 0")
     return args
 
 
@@ -71,6 +84,10 @@ def load_codec(path: Path) -> LLMTranslatorModel:
         or not hasattr(model, "eos_id")
         or not hasattr(model, "latent_dim")
         or not hasattr(model, "latent_decoder_blocks")
+        or not hasattr(model, "head_dim")
+        or not hasattr(model, "latent_head_dim")
+        or not hasattr(model, "num_q_heads")
+        or not hasattr(model, "num_kv_heads")
     ):
         raise RuntimeError("checkpoint 与当前结构不兼容，请重新训练")
     return model
@@ -263,9 +280,17 @@ def train_prior(args: argparse.Namespace) -> None:
         codec_id=codec_id,
     )
 
+    num_q_heads = (
+        codec.num_q_heads if args.num_q_heads is None else args.num_q_heads
+    )
+    num_kv_heads = (
+        codec.num_kv_heads if args.num_kv_heads is None else args.num_kv_heads
+    )
     prior = EfficientPrior(
         n_embd=codec.latent_dim,
-        head_nums=args.head_nums,
+        num_q_heads=num_q_heads,
+        num_kv_heads=num_kv_heads,
+        head_dim=codec.latent_head_dim if args.head_dim is None else args.head_dim,
         n_layer=args.n_layer,
         max_latent_len=codec.max_latent_len,
     ).to(DEVICE)

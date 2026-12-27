@@ -12,17 +12,27 @@ class EfficientPrior(nn.Module):
     def __init__(
         self,
         n_embd: int,
-        head_nums: int,
+        num_q_heads: int,
+        num_kv_heads: int | None,
+        head_dim: int,
         n_layer: int,
         max_latent_len: int,
     ):
         super().__init__()
-        if n_embd % head_nums != 0:
-            raise ValueError("n_embd 必须能被 head_nums 整除")
+        resolved_num_kv_heads = (
+            num_q_heads if num_kv_heads is None else num_kv_heads
+        )
+        if num_q_heads < 1 or resolved_num_kv_heads < 1 or head_dim < 1:
+            raise ValueError("num_q_heads、num_kv_heads 与 head_dim 必须大于 0")
+        if num_q_heads % resolved_num_kv_heads != 0:
+            raise ValueError("num_q_heads 必须能被 num_kv_heads 整除")
         if max_latent_len < 1:
             raise ValueError("max_latent_len 必须大于 0")
 
         self.n_embd: int = n_embd
+        self.num_q_heads: int = num_q_heads
+        self.num_kv_heads: int = resolved_num_kv_heads
+        self.head_dim: int = head_dim
         self.max_latent_len: int = max_latent_len
 
         self.start_embedding: nn.Parameter = nn.Parameter(torch.empty(n_embd))
@@ -32,7 +42,9 @@ class EfficientPrior(nn.Module):
             [
                 module.CausalTransformerBlock(
                     n_embd=n_embd,
-                    n_head=head_nums,
+                    num_q_heads=num_q_heads,
+                    num_kv_heads=resolved_num_kv_heads,
+                    head_dim=head_dim,
                 )
                 for _ in range(n_layer)
             ]

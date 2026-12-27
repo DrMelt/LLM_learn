@@ -7,7 +7,7 @@ from .attention import (
 )
 from .attention_masks import hazard_prefix, log_mask_bias, mask_bias, survival_prefix
 from .character_embedder import CharacterEmbedder
-from .feed_forward import FeedForward
+from .feed_forward import BottleneckFeedForward, FeedForward
 from .forecast_logits_head import ForecastLogitsHead
 from .transformer_blocks import (
     BidirectionalAttentionBlock,
@@ -23,6 +23,7 @@ __all__ = [
     "AdaptiveVectorModifier",
     "BidirectionalAttentionBlock",
     "BidirectionalSelfAttention",
+    "BottleneckFeedForward",
     "CausalSelfAttention",
     "CausalTransformerBlock",
     "CharacterEmbedder",
