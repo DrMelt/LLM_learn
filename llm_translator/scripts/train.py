@@ -491,6 +491,9 @@ def train() -> None:
             or not hasattr(train_env.model, "latent_head_dim")
             or not hasattr(train_env.model, "num_q_heads")
             or not hasattr(train_env.model, "num_kv_heads")
+            or not hasattr(train_env.model, "latent_output_projection")
+            or not hasattr(train_env.model, "human_output_projection")
+            or not hasattr(train_env.model, "human_norm")
         ):
             raise RuntimeError("checkpoint 与当前结构不兼容，请重新训练")
     assert train_env.model is not None

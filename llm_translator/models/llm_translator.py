@@ -17,6 +17,9 @@ class LLMTranslatorModel(TranslatorTrainingMixin):
 
     人类语言侧（嵌入、源编码器、人类解码器）使用 ``n_embd`` 维度；
     高效向量与潜向量提取解码器使用 ``latent_dim`` 维度，两侧之间不做维度投影。
+    两侧解码器末尾各接一个同维线性映射（``latent_output_projection`` 与
+    ``human_output_projection``），再分别经 ``latent_norm`` 与 ``human_norm``
+    归一化得到最终向量。
     潜查询直接取 ``efficient_position``，人类解码器交叉注意力直接读取 ``z``。
     ``head_dim`` 与 ``latent_head_dim`` 显式指定两侧每头维度，不从隐层宽度派生；
     ``latent_head_dim`` 缺省时与 ``head_dim`` 相同。``num_q_heads`` 为 query 头数，
@@ -106,8 +109,15 @@ class LLMTranslatorModel(TranslatorTrainingMixin):
         self.human_source_position: nn.Embedding = nn.Embedding(max_data_len, n_embd)
         self.human_target_position: nn.Embedding = nn.Embedding(max_data_len, n_embd)
         self.efficient_position: nn.Embedding = nn.Embedding(max_latent_len, latent_dim)
+        self.latent_output_projection: nn.Linear = nn.Linear(
+            latent_dim, latent_dim, bias=False
+        )
         self.latent_norm: nn.LayerNorm = nn.LayerNorm(latent_dim)
         self.stop_head: nn.Linear = nn.Linear(latent_dim, 1)
+        self.human_output_projection: nn.Linear = nn.Linear(
+            n_embd, n_embd, bias=False
+        )
+        self.human_norm: nn.LayerNorm = nn.LayerNorm(n_embd)
         self.human_unembed: nn.Linear = nn.Linear(
             n_embd, vocab_map.max_vocab_size, bias=False
         )
@@ -270,8 +280,9 @@ class LLMTranslatorModel(TranslatorTrainingMixin):
 
         ``has_padding=False`` 时输入不含 PAD，跳过源掩码以走 SDPA 无掩码快速路径。
         潜查询直接取 ``efficient_position``（``latent_dim``），由工作在
-        ``latent_dim`` 的潜向量提取解码器对 ``memory_x`` 做交叉注意力得到 ``z``，
-        不再有任何升降维投影。返回的 ``z`` 直接作为人类解码器交叉注意力的记忆。
+        ``latent_dim`` 的潜向量提取解码器对 ``memory_x`` 做交叉注意力，再经同维
+        线性映射 ``latent_output_projection`` 与 ``latent_norm`` 得到 ``z``。
+        返回的 ``z`` 直接作为人类解码器交叉注意力的记忆。
         高效向量的保留概率不采样、不按阈值硬截断：
         ``soft_prefix`` 作为概率掩码直接传入注意力块，由注意力内部转为加性
         ``log`` 偏置；返回的 ``soft_prefix`` 同时供人类解码器交叉注意力使用。
@@ -297,7 +308,7 @@ class LLMTranslatorModel(TranslatorTrainingMixin):
             self_key_mask=None,
             cross_key_mask=source_mask,
         )
-        z = self.latent_norm(latent_hidden)
+        z = self.latent_norm(self.latent_output_projection(latent_hidden))
         # 停止头输出 stop-after hazard：读取 z_t 后决定是否继续保留 z_{t+1}；
         # soft_prefix 直接作为软注意力权重参与前向，梯度从 CE 与长度项回传
         stop_logits = self.stop_head(z).squeeze(-1)
@@ -343,7 +354,7 @@ class LLMTranslatorModel(TranslatorTrainingMixin):
             self_mask = torch.cat([first_valid, prefix_valid], dim=1)
         else:
             self_mask = None
-        return self._run_decoder(
+        hidden = self._run_decoder(
             self.decoder_blocks,
             z,
             queries,
@@ -351,6 +362,11 @@ class LLMTranslatorModel(TranslatorTrainingMixin):
             cross_key_mask=cross_key_mask,
             cross_key_mask_strength=cross_key_mask_strength,
         )
+        return self._human_finalize(hidden)
+
+    def _human_finalize(self, hidden: torch.Tensor) -> torch.Tensor:
+        """人类解码器块输出经同维线性映射与 LayerNorm 得到最终向量。"""
+        return self.human_norm(self.human_output_projection(hidden))
 
     def _human_outputs(
         self,
@@ -474,7 +490,7 @@ class LLMTranslatorModel(TranslatorTrainingMixin):
                     cross_key_mask=cross_key_mask,
                     cross_key_mask_strength=cross_key_mask_strength,
                 )
-            return self.human_unembed(hidden).squeeze(1)
+            return self.human_unembed(self._human_finalize(hidden)).squeeze(1)
 
         return decode_autoregressive(
             steps=steps,
