@@ -9,13 +9,17 @@ grpcio==1.86.1
 Jinja2==3.1.6
 lxml==6.2.1
 Markdown==3.11.4
+markdown-it-py==4.4.0
 MarkupSafe==3.0.4
+mdurl==0.1.2
 mpmath==1.3.0
 networkx==3.7
 numpy==2.5.5
 packaging==26.4
 pillow==13.0.0
 protobuf==7.37.1
+Pygments==2.21.1
+rich==13.9.4
 setuptools==84.2.1
 soupsieve==4.1.6
 sympy==1.14.0

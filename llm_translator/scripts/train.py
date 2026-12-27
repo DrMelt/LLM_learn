@@ -3,6 +3,8 @@ import pickle
 from pathlib import Path
 
 import torch
+from rich.cells import cell_len
+from rich.text import Text
 
 from shared import model_env
 from shared.data import CharacterMapper
@@ -157,6 +159,159 @@ def parse_args() -> argparse.Namespace:
     return args
 
 
+def _print_kv_section(title: str, rows: list[tuple[str, str]]) -> None:
+    """按统一风格输出分组信息：标题加粗，键值左对齐，长值按项折行。"""
+    width = model_env.CONSOLE.width
+    model_env.CONSOLE.print(Text(""), soft_wrap=True)
+    model_env.CONSOLE.print(Text(title, style="bold cyan"), soft_wrap=True)
+    for key, value in rows:
+        for line in _format_kv_line(key, value, width):
+            model_env.CONSOLE.print(line, soft_wrap=True)
+
+
+def _format_kv_line(key: str, value: str, width: int, indent: int = 14) -> list[Text]:
+    """把以双空格分隔的 ``key=value`` 列表排成对齐多行，避免折断键值内部。"""
+    prefix = f"{key:<12}  "
+    available = max(width - len(prefix), 1)
+    items: list[Text] = []
+    for token in value.split("  "):
+        if not token:
+            continue
+        if cell_len(token) <= available:
+            items.append(Text(token))
+        else:
+            items.extend(model_env.wrap_text(Text(token), available))
+    return model_env.pack_items(prefix, items, width, indent, prefix_style="cyan")
+
+
+def _print_launch_info(args: argparse.Namespace, train_env: model_env.TrainEnv) -> None:
+    """输出设备、路径、模型超参数与完整训练配置。"""
+    device_rows: list[tuple[str, str]] = [
+        ("device", str(train_env.device)),
+    ]
+    if train_env.device.type == "cuda":
+        device_rows.append(
+            ("gpu", torch.cuda.get_device_name(train_env.device))
+        )
+    device_rows.extend(
+        [
+            ("model_dir", str(args.model_dir)),
+            ("log_dir", str(args.log_dir)),
+        ]
+    )
+    _print_kv_section("运行环境", device_rows)
+
+    assert train_env.model is not None
+    model = train_env.model
+    model_rows: list[tuple[str, str]] = []
+    if isinstance(model, LLMTranslatorModel):
+        head = model.encoder_blocks[0].self_attention.num_heads if len(
+            model.encoder_blocks
+        ) else "-"
+        model_rows.extend(
+            [
+                (
+                    "n_embd",
+                    f"n_embd={model.n_embd}  latent_dim={model.latent_dim}  "
+                    f"head_nums={head}",
+                ),
+                (
+                    "layers",
+                    f"encoder={len(model.encoder_blocks)}  "
+                    f"latent_decoder={len(model.latent_decoder_blocks)}  "
+                    f"decoder={len(model.decoder_blocks)}  "
+                    f"prior={len(model.prior.blocks)}",
+                ),
+                (
+                    "lengths",
+                    f"max_data_len={model.max_data_len}  "
+                    f"max_latent_len={model.max_latent_len}  "
+                    f"stop_threshold={model.stop_threshold}",
+                ),
+                (
+                    "weights",
+                    f"eos={model.eos_weight}  "
+                    f"prior_mse={model.prior_mse_weight}  "
+                    f"prior_stop={model.prior_stop_weight}",
+                ),
+                (
+                    "regularizer",
+                    f"var={model.regularizer.variance_weight}  "
+                    f"cov={model.regularizer.covariance_weight}  "
+                    f"mean={model.regularizer.mean_weight}  "
+                    f"norm={model.regularizer.norm_weight}  "
+                    f"var_target={model.regularizer.variance_target}",
+                ),
+            ]
+        )
+        if args.load_model:
+            model_rows.append(("checkpoint", f"续训自 {args.model_dir}"))
+        else:
+            model_rows.append(("checkpoint", "新建模型"))
+    _print_kv_section("模型", model_rows)
+
+    effective_batch = args.batch_size * args.accum_steps
+    train_rows: list[tuple[str, str]] = [
+        (
+            "batch",
+            f"batch_size={args.batch_size}  accum_steps={args.accum_steps}  "
+            f"effective_batch={effective_batch}",
+        ),
+        (
+            "eval",
+            f"eval_interval={args.eval_interval}  eval_iters={args.eval_iters}  "
+            f"eval_batch_size={args.eval_batch_size}",
+        ),
+        (
+            "schedule",
+            f"max_steps={args.max_steps or 'inf'}  save_iters={args.save_iters}  "
+            f"warmup_iters={args.warmup_iters}",
+        ),
+        (
+            "data",
+            f"max_data_len={args.max_data_len}  data_limit={args.data_limit or 'all'}  "
+            f"length_bucket_size={args.length_bucket_size}",
+        ),
+        (
+            "length_price",
+            f"target={args.length_price}  "
+            f"warmup_iters={args.length_price_warmup_iters}",
+        ),
+        (
+            "mask_strength",
+            f"target={args.prob_mask_strength}  "
+            f"warmup_iters={args.prob_mask_strength_warmup_iters}",
+        ),
+        (
+            "grad_log",
+            f"grad_log_interval={args.grad_log_interval}"
+            + ("（关闭）" if args.grad_log_interval == 0 else ""),
+        ),
+    ]
+    assert train_env.train_data is not None and train_env.val_data is not None
+    train_rows.append(
+        (
+            "dataset",
+            f"train={len(train_env.train_data)}  val={len(train_env.val_data)}",
+        )
+    )
+    _print_kv_section("训练配置", train_rows)
+
+    if (
+        args.grad_log_interval > 0
+        and args.eval_interval > 0
+        and args.eval_interval % args.grad_log_interval != 0
+    ):
+        warning = Text(
+            f"提示：grad_log_interval={args.grad_log_interval} 不整除 "
+            f"eval_interval={args.eval_interval}，评估时的梯度诊断可能不是当前步；"
+            "可将 grad_log_interval 设为 eval_interval 的约数。",
+            style="yellow",
+        )
+        for line in model_env.wrap_text(warning, model_env.CONSOLE.width):
+            model_env.CONSOLE.print(line, soft_wrap=True)
+
+
 def train() -> None:
     args = parse_args()
     model_dir = args.model_dir
@@ -164,9 +319,6 @@ def train() -> None:
 
     train_env = model_env.TrainEnv()
     train_env.setup_tensorboard(args.log_dir)
-    print(f"设备: {train_env.device}")
-    if train_env.device.type == "cuda":
-        print(f"GPU: {torch.cuda.get_device_name(train_env.device)}")
 
     if not args.load_model:
         with (data_dir / "character_mapper.pkl").open("rb") as f:
@@ -182,10 +334,11 @@ def train() -> None:
             max_data_len=256,
             stop_threshold=0.5,
             length_price=args.length_price,
-            latent_variance_weight=0.1,
-            latent_covariance_weight=0.05,
+            latent_variance_weight=0.5,
+            latent_covariance_weight=0.5,
+            latent_mean_weight=0.2,
             latent_norm_weight=0.0,
-            variance_target=0.2,
+            variance_target=0.5,
             eos_weight=1.0,
             prior_n_layer=4,
             prior_mse_weight=0.1,
@@ -224,18 +377,7 @@ def train() -> None:
         train_env.train_data = train_env.train_data[: args.data_limit]
         train_env.val_data = train_env.val_data[: args.data_limit]
 
-    print(
-        f"训练配置: batch_size={args.batch_size}, accum_steps={args.accum_steps}, "
-        f"max_data_len={args.max_data_len}, max_steps={args.max_steps}, "
-        f"eval_interval={args.eval_interval}, data_limit={args.data_limit}, "
-        f"save_iters={args.save_iters}, warmup_iters={args.warmup_iters}, "
-        f"length_price={args.length_price}, "
-        f"length_price_warmup_iters={args.length_price_warmup_iters}, "
-        f"prob_mask_strength={args.prob_mask_strength}, "
-        f"prob_mask_strength_warmup_iters={args.prob_mask_strength_warmup_iters}, "
-        f"grad_log_interval={args.grad_log_interval}, "
-        f"length_bucket_size={args.length_bucket_size}"
-    )
+    _print_launch_info(args, train_env)
 
     train_env.train_loop(
         save_iters=args.save_iters,

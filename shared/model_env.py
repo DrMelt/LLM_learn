@@ -1,8 +1,16 @@
+import math
 import re
+import time
+from collections.abc import Iterable
 from pathlib import Path
 from typing import cast
 
 import torch
+from rich import box
+from rich.cells import cell_len
+from rich.console import Console, Group
+from rich.table import Table
+from rich.text import Text
 from torch.optim.lr_scheduler import LRScheduler
 from torch.utils.tensorboard import SummaryWriter
 from torchinfo import summary
@@ -12,6 +20,486 @@ from .device import DEVICE
 from .model_base import LLM_ModelBase
 
 MODEL_FILE_PATTERN: re.Pattern[str] = re.compile(r"^model_(\d+)\.pth$")
+CONSOLE: Console = Console(highlight=False, soft_wrap=True)
+# 与 compute_losses 返回的指标键一一对应：父项加粗，子项缩进展示
+LOSS_SECTIONS: tuple[tuple[str, tuple[str, ...]], ...] = (
+    (
+        "token_loss",
+        ("content_ce", "eos_ce", "content_loss", "eos_loss"),
+    ),
+    (
+        "length_loss",
+        ("reward", "valid_len", "expected_len", "stop_prob"),
+    ),
+    (
+        "reg_loss",
+        (
+            "reg_var_loss",
+            "reg_cov_loss",
+            "reg_mean_loss",
+            "reg_norm_loss",
+            "var",
+            "cov",
+            "mean_sq",
+            "norm",
+        ),
+    ),
+    (
+        "prior_loss",
+        (
+            "prior_mse",
+            "prior_stop",
+            "prior_stop_acc",
+            "prior_mse_loss",
+            "prior_stop_loss",
+        ),
+    ),
+)
+# 仅展示训练步单值的状态量，评估列永远重复同一常量，单独放入脚注
+STEP_ONLY_METRICS: frozenset[str] = frozenset(
+    {"price", "mask_strength", "total_loss"}
+)
+GRAD_TERM_ORDER: tuple[str, ...] = ("token", "length", "reg", "prior")
+GRAD_GROUP_ORDER: tuple[str, ...] = (
+    "human",
+    "encoder",
+    "latent_decoder",
+    "decoder",
+    "latent",
+    "prior",
+)
+METRIC_WIDTH: int = 10
+SIGNED_WIDTH: int = 11
+# 状态块之间与脚注前使用的视觉分隔
+BLANK_LINE: Text = Text("")
+LABEL_STYLE: str = "bold cyan"
+# 排版换行时避免出现在行首的全角/半角标点
+_NO_LINE_START: frozenset[str] = frozenset(
+    "，。；：、！？）》】」』”’…—,.!?;:%)]}"
+)
+SUB_LABEL_STYLE: str = "cyan"
+NOTE_STYLE: str = "dim"
+CAUTION_STYLE: str = "yellow"
+
+
+def _metric_value(value: float | torch.Tensor | None, default: float = 0.0) -> float:
+    """把指标值统一转换成 Python float，缺失值返回 ``default``。"""
+    if value is None:
+        return default
+    if isinstance(value, torch.Tensor):
+        return float(value.detach().item())
+    return float(value)
+
+
+def _format_metric(
+    value: float | torch.Tensor | None,
+    width: int = METRIC_WIDTH,
+    digits: int = 4,
+) -> Text:
+    """把指标值格式化为等宽科学计数法，缺失值显示为 ``--``，非有限值标红。"""
+    if value is None:
+        return Text(f"{'--':>{width}}", style="bright_black")
+    number = _metric_value(value)
+    if not math.isfinite(number):
+        return Text(f"{str(number):>{width}}", style="bold red")
+    return Text(f"{number:{width}.{digits}e}")
+
+
+def _format_signed(
+    value: float | torch.Tensor | None,
+    width: int = SIGNED_WIDTH,
+    digits: int = 4,
+) -> Text:
+    """格式化带符号指标（余弦/投影占比），使用中性配色避免好坏暗示。"""
+    if value is None:
+        return Text(f"{'--':>{width}}", style="bright_black")
+    number = _metric_value(value)
+    if not math.isfinite(number):
+        return Text(f"{str(number):>{width}}", style="bold red")
+    style = "bright_black" if abs(number) < 1e-4 else ""
+    return Text(f"{number:+{width}.{digits}e}", style=style)
+
+
+def _styled(text: Text, style: str) -> Text:
+    """返回应用额外样式后的副本，供整行加粗等场景使用。"""
+    if not style:
+        return text
+    result = text.copy()
+    result.stylize(style)
+    return result
+
+
+def _new_status_table(
+    title: Text | None = None,
+    padding: tuple[int, int] = (0, 1),
+) -> Table:
+    """创建训练状态表：无外框，使用水平分隔线并左对齐标题。"""
+    return Table(
+        box=box.HORIZONTALS,
+        show_edge=False,
+        pad_edge=False,
+        collapse_padding=True,
+        padding=padding,
+        header_style="bold cyan",
+        title=title,
+        title_justify="left",
+        caption_justify="left",
+    )
+
+
+GRAD_SUMMARY_METRICS: frozenset[str] = frozenset(
+    {
+        "grad_norm_total",
+        "grad_norm_pre_clip",
+        "grad_norm_post_clip",
+        "grad_clip_max_norm",
+        "grad_clipped",
+    }
+)
+
+
+def _grad_term_stems(metric_names: Iterable[str]) -> list[str]:
+    """按固定顺序返回待展示的梯度分项词干，未知词干按字母序追加。"""
+    stems: set[str] = set()
+    for name in metric_names:
+        if not name.startswith("grad_") or name in GRAD_SUMMARY_METRICS:
+            continue
+        for suffix in ("_norm", "_cos", "_share"):
+            if name.endswith(suffix):
+                stem = name[len("grad_") : -len(suffix)]
+                if not stem.startswith("group_") and not stem.startswith("norm_"):
+                    stems.add(stem)
+                break
+    ordered = [stem for stem in GRAD_TERM_ORDER if stem in stems]
+    ordered.extend(sorted(stems - set(GRAD_TERM_ORDER)))
+    return ordered
+
+
+def _grad_group_names(metric_names: Iterable[str]) -> list[str]:
+    """按固定顺序返回存在的模块组名，未知模块组按字母序追加。"""
+    names = {
+        name[len("grad_group_") : -len("_norm")]
+        for name in metric_names
+        if name.startswith("grad_group_") and name.endswith("_norm")
+    }
+    ordered = [group for group in GRAD_GROUP_ORDER if group in names]
+    ordered.extend(sorted(names - set(GRAD_GROUP_ORDER)))
+    return ordered
+
+
+def _natural_width(table: Table) -> int:
+    """表格不做换行时所需的渲染宽度。"""
+    measured = table.__rich_measure__(CONSOLE, CONSOLE.options)
+    return max(int(measured.maximum), 1)
+
+
+def wrap_text(text: Text, width: int) -> list[Text]:
+    """按显示宽度折行（中文按双宽计算），空文本返回单行空文本。
+
+    优先在空格处换行，避免折断 ``key=value`` 之类的标识符；单个超长 token
+    （如路径）才按字符折行。中文按字符折行，不做英文单词回退。
+    """
+    width = max(width, 1)
+    plain = text.plain
+    if not plain:
+        return [Text("", style=text.style)]
+    offsets: list[int] = []
+    line_start = 0
+    line_cells = 0
+
+    def newline_at(cut: int) -> None:
+        nonlocal line_start, line_cells
+        offsets.append(cut)
+        line_start = cut
+        line_cells = 0
+
+    def add_ascii_token(token_start: int, token_end: int) -> None:
+        nonlocal line_cells
+        token_cells = cell_len(plain[token_start:token_end])
+        if line_cells > 0 and line_cells + token_cells > width:
+            newline_at(token_start)
+        if token_cells <= width:
+            line_cells += token_cells
+            return
+        cursor = token_start
+        while cursor < token_end:
+            cut = cursor
+            cells = 0
+            last_break = -1
+            while cut < token_end:
+                w = cell_len(plain[cut])
+                if cells + w > width and cut > cursor:
+                    break
+                cells += w
+                if plain[cut] in "/,":
+                    last_break = cut + 1
+                cut += 1
+            if cut < token_end and last_break > cursor:
+                cut = last_break
+            if cut == cursor:
+                cut = cursor + 1
+            line_cells = cell_len(plain[cursor:cut])
+            if cut < token_end:
+                newline_at(cut)
+            cursor = cut
+
+    index = 0
+    length = len(plain)
+    while index < length:
+        char = plain[index]
+        if char == "\n":
+            newline_at(index)
+            index += 1
+            continue
+        if char == " ":
+            if line_cells > 0:
+                line_cells += 1
+                if line_cells > width:
+                    newline_at(index)
+            index += 1
+            continue
+        if ord(char) < 128:
+            token_start = index
+            while (
+                index < length
+                and plain[index] not in " \n"
+                and ord(plain[index]) < 128
+            ):
+                index += 1
+            add_ascii_token(token_start, index)
+            continue
+        # CJK 等非 ASCII 字符按单字符可断；避免行首出现标点
+        char_width = cell_len(char)
+        if line_cells > 0 and line_cells + char_width > width:
+            cut = index
+            if char in _NO_LINE_START and cut - 1 > line_start:
+                cut -= 1
+            newline_at(cut)
+            line_cells = cell_len(plain[cut : index + 1])
+        else:
+            line_cells += char_width
+        index += 1
+    lines = list(text.divide(offsets)) if offsets else [text.copy()]
+    cleaned: list[Text] = []
+    for line in lines:
+        line.rstrip()
+        if line.plain or not cleaned:
+            cleaned.append(line)
+    return cleaned or [Text("")]
+
+
+def _grad_limit(train_metrics: dict[str, float | torch.Tensor]) -> float | None:
+    """从梯度指标中恢复裁剪阈值；缺少字段时返回 None。"""
+    clip_limit = train_metrics.get("grad_clip_max_norm")
+    if clip_limit is None:
+        return None
+    return _metric_value(clip_limit)
+
+
+def pack_items(
+    prefix: str,
+    items: list[Text],
+    width: int,
+    indent: int,
+    prefix_style: str = LABEL_STYLE,
+) -> list[Text]:
+    """在 ``width`` 内排布带前缀的指标项；按项换行，不拆断数值。"""
+    if not items:
+        return [Text(prefix, style=prefix_style)]
+    lines: list[Text] = []
+    line = Text(prefix, style=prefix_style)
+    for index, item in enumerate(items):
+        separator = 2 if index > 0 else 0
+        if index > 0 and line.cell_len + separator + item.cell_len > width:
+            lines.append(line)
+            line = Text(" " * indent)
+            separator = 0
+        if separator:
+            line.append(" " * separator)
+        line.append_text(item)
+    lines.append(line)
+    return lines
+
+
+def _grad_norm_summary(
+    grad_metrics: dict[str, float | torch.Tensor],
+    width: int,
+    *,
+    compact: bool = False,
+) -> list[Text]:
+    """生成裁剪前后梯度范数与是否触发裁剪的摘要行，按宽度换行。"""
+    value_width = 9 if compact else METRIC_WIDTH
+    digits = 3 if compact else 4
+    pre = grad_metrics.get("grad_norm_pre_clip")
+    if pre is None:
+        pre = grad_metrics.get("grad_norm_total")
+    post = grad_metrics.get("grad_norm_post_clip")
+    limit = _grad_limit(grad_metrics)
+    clipped = grad_metrics.get("grad_clipped")
+    items: list[Text] = []
+    if pre is not None:
+        items.append(
+            Text.assemble(
+                ("裁剪前 ", SUB_LABEL_STYLE),
+                _format_metric(pre, width=value_width, digits=digits),
+            )
+        )
+    if post is not None:
+        items.append(
+            Text.assemble(
+                ("裁剪后 ", SUB_LABEL_STYLE),
+                _format_metric(post, width=value_width, digits=digits),
+            )
+        )
+    if limit is not None:
+        items.append(Text(f"max_norm={limit:.2f}", style=NOTE_STYLE))
+    if clipped is not None:
+        did_clip = _metric_value(clipped) >= 0.5
+        items.append(
+            Text(
+                "已裁剪" if did_clip else "未裁剪",
+                style=CAUTION_STYLE if did_clip else NOTE_STYLE,
+            )
+        )
+    return pack_items("总梯度范数  ", items, width, 12)
+
+
+def _grad_group_summary(
+    grad_metrics: dict[str, float | torch.Tensor],
+    width: int,
+    *,
+    compact: bool = False,
+) -> list[Text]:
+    """生成分模块梯度范数，按终端宽度自动换行。"""
+    groups = _grad_group_names(grad_metrics)
+    if not groups:
+        return []
+    value_width = 9 if compact else METRIC_WIDTH
+    digits = 3 if compact else 4
+    items = [
+        Text.assemble(
+            (f"{label} ", SUB_LABEL_STYLE),
+            _format_metric(
+                grad_metrics.get(f"grad_group_{label}_norm"),
+                width=value_width,
+                digits=digits,
+            ),
+        )
+        for label in groups
+    ]
+    return pack_items("分模块范数  ", items, width, 12)
+
+
+def _status_grad_table(
+    grad_metrics: dict[str, float | torch.Tensor],
+    *,
+    compact: bool = False,
+) -> Table | None:
+    """构建梯度诊断表：逐分项给出范数、余弦与投影占比。
+
+    ``compact=True`` 时缩短表头与数值精度，确保 40 列终端不截断指数。
+    """
+    stems = _grad_term_stems(grad_metrics)
+    if not stems:
+        return None
+    table = _new_status_table(padding=(0, 0) if compact else (0, 1))
+    table.add_column("term", style="cyan", no_wrap=True)
+    if compact:
+        table.add_column("norm", justify="right", no_wrap=True)
+        table.add_column("cos", justify="right", no_wrap=True)
+        table.add_column("share", justify="right", no_wrap=True)
+        for stem in stems:
+            table.add_row(
+                Text(stem),
+                _format_metric(grad_metrics.get(f"grad_{stem}_norm"), width=9, digits=3),
+                _format_signed(
+                    grad_metrics.get(f"grad_{stem}_cos"), width=10, digits=3
+                ),
+                _format_signed(
+                    grad_metrics.get(f"grad_{stem}_share"), width=10, digits=3
+                ),
+            )
+        return table
+    table.add_column("norm", justify="right", no_wrap=True)
+    table.add_column("cos", justify="right", no_wrap=True)
+    table.add_column("proj_share", justify="right", no_wrap=True)
+    for stem in stems:
+        table.add_row(
+            Text(stem),
+            _format_metric(grad_metrics.get(f"grad_{stem}_norm")),
+            _format_signed(grad_metrics.get(f"grad_{stem}_cos")),
+            _format_signed(grad_metrics.get(f"grad_{stem}_share")),
+        )
+    return table
+
+
+def _status_grad_block(
+    grad_metrics: dict[str, float | torch.Tensor],
+    grad_step: int | None,
+    width: int,
+    *,
+    current_step: int | None = None,
+) -> list[Table | Text]:
+    """构建完整梯度诊断区：标题、范数摘要、逐分项表与说明。"""
+    if not grad_metrics:
+        return []
+    heading = Text.assemble(("梯度诊断", "bold"))
+    if grad_step is not None:
+        heading.append(f"  step {grad_step}", style=SUB_LABEL_STYLE)
+        if current_step is not None and current_step != grad_step:
+            heading.append(
+                f"  最近一次采集（当前 step {current_step} 未到采集间隔）",
+                style=NOTE_STYLE,
+            )
+    grad_table = _status_grad_table(grad_metrics)
+    compact = False
+    if grad_table is not None and _natural_width(grad_table) > width:
+        grad_table = _status_grad_table(grad_metrics, compact=True)
+        compact = True
+    parts: list[Table | Text] = []
+    parts.extend(wrap_text(heading, width))
+    parts.extend(_grad_norm_summary(grad_metrics, width, compact=compact))
+    if grad_table is not None:
+        table_width = _natural_width(grad_table)
+        grad_table.width = table_width
+        parts.append(grad_table)
+    parts.extend(_grad_group_summary(grad_metrics, width, compact=compact))
+    note = (
+        "cos 为分项梯度与总梯度的余弦；proj_share（窄终端为 share）为分项在"
+        "总梯度上的投影占比，各分项之和≈1，单项可超过 1。"
+    )
+    parts.extend(wrap_text(Text(note, style=NOTE_STYLE), width))
+    return parts
+
+
+def _status_loss_sections(
+    available: set[str],
+) -> list[list[tuple[str, str, bool]]]:
+    """按固定分组顺序列出可用的损失指标，附带未见过的诊断指标。"""
+    known = {head for head, _ in LOSS_SECTIONS}
+    known.update(name for _, children in LOSS_SECTIONS for name in children)
+    sections: list[list[tuple[str, str, bool]]] = []
+    for head, children in LOSS_SECTIONS:
+        entries: list[tuple[str, str, bool]] = []
+        if head in available:
+            entries.append((head, head, True))
+        entries.extend(
+            (f"  {name}", name, False)
+            for name in children
+            if name in available and name not in STEP_ONLY_METRICS
+        )
+        if entries:
+            sections.append(entries)
+    extras = sorted(
+        name
+        for name in available
+        if name not in known
+        and name not in STEP_ONLY_METRICS
+        and not name.startswith("grad_")
+    )
+    if extras:
+        sections.append([(name, name, False) for name in extras])
+    return sections
 
 
 def latest_model_path(model_dir: Path) -> Path:
@@ -53,10 +541,18 @@ class TrainEnv:
         return self.model
 
     def load_model(self, model_path: Path) -> LLM_ModelBase:
-        """从文件加载模型"""
+        """从文件加载模型，并提示实际加载的 checkpoint 路径与步数。"""
         self.model = cast(LLM_ModelBase, torch.load(model_path, weights_only=False))
         assert self.model is not None, "Model loading failed"
         self.model.to(self.device).train()
+        CONSOLE.print(
+            Text.assemble(
+                ("已加载模型  ", LABEL_STYLE),
+                (str(model_path), ""),
+                (f"  (step {self.model.iter_n})", NOTE_STYLE),
+            ),
+            soft_wrap=True,
+        )
         return self.model
 
     def load_latest_model(self, save_dir: Path) -> LLM_ModelBase:
@@ -161,10 +657,20 @@ class TrainEnv:
         """保存模型文件"""
         assert self.model is not None, "没有可保存的模型"
 
-        save_dir.mkdir(exist_ok=True)
+        save_dir.mkdir(parents=True, exist_ok=True)
         model_path = save_dir / f"model_{self.model.iter_n}.pth"
         torch.save(self.model, model_path)
-        print(f"模型已保存到 {model_path}")
+        CONSOLE.print(
+            Group(
+                Text(""),
+                Text.assemble(
+                    ("模型已保存  ", LABEL_STYLE),
+                    (str(model_path), ""),
+                    (f"  (step {self.model.iter_n})", NOTE_STYLE),
+                ),
+            ),
+            soft_wrap=True,
+        )
 
     def log_metrics(
         self,
@@ -189,55 +695,389 @@ class TrainEnv:
                     value = value.item()
                 self.writer.add_scalar(f"Train/{name}", value, step)
 
-        for name, value in losses.items():
-            if "/" in name:
+        grad_metrics = getattr(self.model, "last_grad_metrics", None)
+        grad_step = getattr(self.model, "last_grad_step", None)
+        if grad_metrics and grad_step == step:
+            for name, value in grad_metrics.items():
                 if isinstance(value, torch.Tensor):
                     value = value.item()
-                self.writer.add_scalar(f"Eval/{name}", value, step)
+                self.writer.add_scalar(f"Grad/{name}", value, step)
+
+        for name, value in losses.items():
+            # Eval/*/total_loss 与 Loss/{split} 重复，跳过以免出现两条相同曲线
+            if "/" not in name or name.endswith("/total_loss"):
+                continue
+            if isinstance(value, torch.Tensor):
+                value = value.item()
+            self.writer.add_scalar(f"Eval/{name}", value, step)
 
     def print_training_status(self, losses: dict[str, torch.Tensor]) -> None:
-        """打印训练状态"""
+        """打印训练状态：项目与 TensorBoard 记录保持一致。
+
+        标题行的 ``step``/``lr`` 对应 ``Learning Rate``；``Train-step`` 列为上一
+        训练步的随机采样指标（可能处于预热），对应 ``Train/*``；``total_loss``
+        行的评估值对应 ``Loss/train``、``Loss/val``；``Eval/train``/``Eval/val``
+        列对应 ``Eval/*``，使用评估模式与目标超参数。
+        """
         assert self.model is not None, "请先初始化模型"
         assert self.scheduler is not None, "请先初始化学习率调度器"
 
+        width = CONSOLE.width
+        compact = width < 48
+        digits = 3 if compact else 4
+        metric_width = 9 if compact else METRIC_WIDTH
+
         lr = self.scheduler.get_last_lr()[0]
-        lr_str = f"\t lr {lr:.2e}" if lr is not None else ""
-        print(
-            f"step {self.model.iter_n}\t{lr_str}\t train loss {losses['train']:.4e}\t val loss {losses['val']:.4e}"
+        lr_text = (
+            f"{float(lr):{metric_width}.{digits}e}"
+            if lr is not None
+            else f"{'N/A':>{metric_width}}"
         )
-        train_metrics = getattr(self.model, "last_train_metrics", None)
-        if train_metrics:
-            token_loss = float(train_metrics.get("token_loss", 0.0))
-            eos_ce = float(train_metrics.get("eos_ce", 0.0))
-            length_loss = float(train_metrics.get("length_loss", 0.0))
-            reg_loss = float(train_metrics.get("reg_loss", 0.0))
-            prior_loss = float(train_metrics.get("prior_loss", 0.0))
-            print(
-                f"\t token {token_loss:.4f} eos_ce {eos_ce:.4f} length {length_loss:.4f} "
-                f"reg {reg_loss:.4f} prior {prior_loss:.4f}"
+        current_step = self.model.iter_n
+        title = Text.assemble(
+            ("step ", LABEL_STYLE),
+            (f"{current_step:>7}", "bold"),
+            "  ",
+            ("lr ", LABEL_STYLE),
+            lr_text,
+        )
+
+        train_metrics = getattr(self.model, "last_train_metrics", None) or {}
+        grad_metrics = getattr(self.model, "last_grad_metrics", None) or {}
+        grad_step = getattr(self.model, "last_grad_step", None)
+        if not grad_metrics and "grad_norm_total" in train_metrics:
+            # 兼容仍把梯度指标混在 last_train_metrics 中的模型
+            grad_metrics = train_metrics
+            grad_step = current_step
+
+        eval_keys = {
+            name.split("/", 1)[1]
+            for name in losses
+            if name.startswith(("train/", "val/"))
+        }
+        # 与 TensorBoard 一致：total_loss 由 Loss/{split} 单独记录，不在分项列中重复
+        eval_keys.discard("total_loss")
+        eval_keys -= STEP_ONLY_METRICS
+        has_train = bool(train_metrics)
+        has_eval = bool(eval_keys)
+
+        # 有 last_train_metrics 的模型（如 llm_translator）始终保留 Train-step 列，
+        # step 0 显示 --，避免列位置跳动；其它模型仅在需要时加列
+        has_train_attr = hasattr(self.model, "last_train_metrics")
+        show_train = has_train_attr or has_train or bool(grad_metrics)
+        show_eval = has_eval or not has_train_attr
+        train_metrics = {
+            name: value
+            for name, value in train_metrics.items()
+            if not name.startswith("grad_")
+        }
+
+        def build_table(
+            *,
+            with_train: bool,
+            with_eval: bool,
+            table_title: Text | None,
+        ) -> Table:
+            table = _new_status_table(table_title, padding=(0, 0) if compact else (0, 1))
+            table.add_column("metric", style="cyan", no_wrap=True)
+            if with_train:
+                table.add_column("Train-step", justify="right", no_wrap=True)
+            if with_eval:
+                table.add_column("Eval/train", justify="right", no_wrap=True)
+                table.add_column("Eval/val", justify="right", no_wrap=True)
+
+            def add_row(
+                label: str,
+                name: str,
+                *,
+                style: str = "",
+                end_section: bool = False,
+                eval_values: tuple[
+                    float | torch.Tensor | None, float | torch.Tensor | None
+                ]
+                | None = None,
+            ) -> None:
+                cells: list[Text] = [Text(label, style=style)]
+                if with_train:
+                    cells.append(
+                        _styled(
+                            _format_metric(
+                                train_metrics.get(name),
+                                width=metric_width,
+                                digits=digits,
+                            ),
+                            style,
+                        )
+                    )
+                if with_eval:
+                    train_value, val_value = (
+                        eval_values
+                        if eval_values is not None
+                        else (losses.get(f"train/{name}"), losses.get(f"val/{name}"))
+                    )
+                    cells.append(
+                        _styled(
+                            _format_metric(
+                                train_value, width=metric_width, digits=digits
+                            ),
+                            style,
+                        )
+                    )
+                    cells.append(
+                        _styled(
+                            _format_metric(val_value, width=metric_width, digits=digits),
+                            style,
+                        )
+                    )
+                table.add_row(*cells, end_section=end_section)
+
+            add_row(
+                "total_loss",
+                "total_loss",
+                style="bold",
+                end_section=True,
+                eval_values=(losses.get("train"), losses.get("val")),
             )
-            grad_total = train_metrics.get("grad_norm_total")
-            if grad_total is not None:
-                shares = ", ".join(
-                    f"{name[:-5]} {float(train_metrics.get(f'grad_{name[:-5]}_share', 0.0)):+.2f}"
-                    for name in ("token_loss", "length_loss", "reg_loss", "prior_loss")
+            available = set(train_metrics) | eval_keys
+            sections = _status_loss_sections(available)
+            for index, entries in enumerate(sections):
+                last_section = index == len(sections) - 1
+                for offset, (label, name, is_head) in enumerate(entries):
+                    add_row(
+                        label,
+                        name,
+                        style="bold" if is_head else "",
+                        end_section=not last_section and offset == len(entries) - 1,
+                    )
+            return table
+
+        parts: list[Table | Text] = [BLANK_LINE]
+        if compact and show_train and not has_train and has_eval:
+            # step 0 尚无训练指标：只输出评估表，避免整列 -- 占空间
+            show_train = False
+        if compact and show_train and show_eval:
+            # 40 列无法并排放下指标名 + 3 列数值：拆成训练步表与评估表
+            train_table = build_table(
+                with_train=True, with_eval=False, table_title=title
+            )
+            eval_table = build_table(
+                with_train=False,
+                with_eval=True,
+                table_title=Text("Eval 评估（train / val 多次采样均值）", style=SUB_LABEL_STYLE),
+            )
+            table_width = max(_natural_width(train_table), _natural_width(eval_table))
+            train_table.width = table_width
+            eval_table.width = table_width
+            parts.extend([train_table, eval_table])
+        else:
+            table = build_table(
+                with_train=show_train, with_eval=show_eval, table_title=title
+            )
+            natural = _natural_width(table)
+            if natural > width:
+                table.width = natural
+            parts.append(table)
+
+        if grad_metrics:
+            parts.append(Text(""))
+            parts.extend(
+                _status_grad_block(
+                    grad_metrics,
+                    grad_step,
+                    max(width, 40),
+                    current_step=current_step,
                 )
-                print(
-                    f"\t grad_norm {float(grad_total):.3f} pre_clip {float(train_metrics.get('grad_norm_pre_clip', 0.0)):.3f} "
-                    f"| share {shares}"
+            )
+
+        notes = self._status_notes(
+            current_step=current_step,
+            train_metrics=train_metrics,
+            width=width,
+            show_train=show_train,
+        )
+        if notes:
+            parts.append(Text(""))
+            parts.extend(notes)
+        CONSOLE.print(Group(*parts), soft_wrap=True)
+
+    def _status_notes(
+        self,
+        *,
+        current_step: int,
+        train_metrics: dict[str, float | torch.Tensor],
+        width: int,
+        show_train: bool = True,
+    ) -> list[Text]:
+        """生成状态块脚注：解释列口径与当前预热超参数。"""
+        lines: list[str] = []
+        if show_train and train_metrics:
+            lines.append(
+                "Train-step 为上一训练步随机采样指标，训练侧超参数可能处于预热；"
+                "Eval/* 为评估模式下按目标超参数多次采样的均值。"
+            )
+        elif show_train and current_step == 0:
+            lines.append("step 0 尚无训练步指标，Train-step 列显示 --。")
+        price = getattr(self.model, "length_price", None)
+        price_warmup = getattr(self.model, "length_price_warmup_iters", 0)
+        strength = getattr(self.model, "prob_mask_strength", None)
+        strength_warmup = getattr(self.model, "prob_mask_strength_warmup_iters", 0)
+        in_price_warmup = (
+            price is not None
+            and price_warmup > 0
+            and current_step < price_warmup
+        )
+        in_mask_warmup = (
+            strength is not None
+            and strength_warmup > 0
+            and current_step < strength_warmup
+        )
+        if in_price_warmup or in_mask_warmup:
+            parts: list[str] = []
+            if in_price_warmup and price is not None:
+                effective = price * min(1.0, current_step / price_warmup)
+                parts.append(
+                    f"length_price={effective:.3g}/{price:.3g} ({current_step}/{price_warmup})"
                 )
+            if in_mask_warmup and strength is not None:
+                effective = strength * min(1.0, current_step / strength_warmup)
+                parts.append(
+                    f"prob_mask_strength={effective:.3g}/{strength:.3g} ({current_step}/{strength_warmup})"
+                )
+            lines.append("预热中：" + "；".join(parts))
+        out: list[Text] = []
+        for line in lines:
+            out.extend(wrap_text(Text(line, style=NOTE_STYLE), width))
+        return out
 
     def model_summary(self, input_size: tuple[int, ...], depth: int = 3) -> None:
-        """打印模型摘要信息"""
+        """打印模型结构摘要：各顶层子模块参数量与总参数/显存估算。
+
+        使用 torchinfo 统计前向涉及的模块，并补列前向未执行但注册在模型中的
+        顶层模块（如 llm_translator 的 prior），各模块参数量按去重后统计。
+        """
         assert self.model is not None, "请先初始化模型"
 
-        summary(
+        stats = summary(
             self.model,
             input_size=input_size,
             dtypes=[torch.long],
             row_settings=["var_names"],
             depth=depth,
+            verbose=0,
         )
+        width = CONSOLE.width
+        compact = width < 58
+        table = _new_status_table(Text("模型结构", style="bold"), padding=(0, 0))
+        table.add_column("module", style="cyan", no_wrap=True)
+        if not compact:
+            table.add_column("type", no_wrap=True)
+            table.add_column("output", justify="right", no_wrap=True)
+        table.add_column("params", justify="right", no_wrap=True)
+
+        info_by_name: dict[str, tuple[str, str]] = {}
+        executed: set[str] = set()
+        for row in stats.summary_list:
+            if row.depth > 1:
+                continue
+            name = str(row.var_name)
+            if name in info_by_name:
+                continue
+            output = (
+                "x".join(str(dim) for dim in row.output_size)
+                if row.output_size
+                else "-"
+            )
+            info_by_name[name] = (row.class_name or "-", output)
+            if row.executed:
+                executed.add(name)
+
+        # 共享参数（如 tied embedding）只计入首次出现的模块
+        counted: set[int] = set()
+        module_rows: list[tuple[str, str, str, int, bool]] = []
+        for name, child in self.model.named_children():
+            unique = [
+                param for param in child.parameters() if id(param) not in counted
+            ]
+            if not unique:
+                continue
+            counted.update(id(param) for param in unique)
+            type_name, output = info_by_name.get(
+                name, (type(child).__name__, "-")
+            )
+            module_rows.append(
+                (
+                    name,
+                    type_name,
+                    output,
+                    sum(param.numel() for param in unique),
+                    name in executed or name in info_by_name,
+                )
+            )
+        table.add_row(
+            Text(type(self.model).__name__, style="bold"),
+            *(
+                []
+                if compact
+                else [Text("-", style=NOTE_STYLE), Text("-")]
+            ),
+            Text(f"{sum(p.numel() for p in self.model.parameters()):,}"),
+        )
+        for name, type_name, output, num_params, in_forward in module_rows:
+            label = name if in_forward else f"{name} (not in forward)"
+            cells: list[Text] = [Text(label)]
+            if not compact:
+                cells.append(Text(type_name, style=NOTE_STYLE))
+                cells.append(Text(output))
+            cells.append(Text(f"{num_params:,}"))
+            table.add_row(*cells)
+        natural = _natural_width(table)
+        if natural > width:
+            table.width = natural
+
+        trainable = sum(
+            param.numel() for param in self.model.parameters() if param.requires_grad
+        )
+        counted_ids: set[int] = set()
+        total_bytes = 0
+        for param in self.model.parameters():
+            if id(param) in counted_ids:
+                continue
+            counted_ids.add(id(param))
+            total_bytes += param.numel() * param.element_size()
+        total_params = sum(p.numel() for p in self.model.parameters())
+        param_mb = total_bytes / (1024**2)
+        output_mb = stats.total_output_bytes / (1024**2)
+        total_mb = param_mb + output_mb
+        parts: list[Table | Text] = [table]
+        parts.extend(
+            pack_items(
+                "参数  ",
+                [
+                    Text.assemble(("总计 ", SUB_LABEL_STYLE), (f"{total_params:,}", "")),
+                    Text.assemble(("可训练 ", SUB_LABEL_STYLE), (f"{trainable:,}", "")),
+                    Text.assemble(("参数 ", SUB_LABEL_STYLE), (f"{param_mb:.2f} MB", "")),
+                    Text.assemble(
+                        ("前向输出 ", SUB_LABEL_STYLE), (f"{output_mb:.2f} MB", "")
+                    ),
+                    Text.assemble(("合计 ", SUB_LABEL_STYLE), (f"{total_mb:.2f} MB", "")),
+                ],
+                width,
+                6,
+            )
+        )
+        parts.extend(
+            pack_items(
+                "输入  ",
+                [
+                    Text(f"{tuple(input_size)}"),
+                    Text.assemble(("dtype ", SUB_LABEL_STYLE), ("torch.long", "")),
+                ],
+                width,
+                6,
+            )
+        )
+        parts.append(Text(""))
+        CONSOLE.print(Group(*parts), soft_wrap=True)
 
     def train_loop(
         self,
@@ -256,6 +1096,9 @@ class TrainEnv:
         assert self.model is not None, "请先初始化模型"
 
         eval_batch: int = eval_batch_size if eval_batch_size is not None else batch_size
+        start_time = time.monotonic()
+        start_step = self.model.iter_n
+        last_losses: dict[str, torch.Tensor] | None = None
 
         while True:
             if save_iters > 0 and self.model.iter_n % save_iters == 0:
@@ -267,6 +1110,7 @@ class TrainEnv:
                     eval_iters=eval_iters,
                     block_size_range=(1, max_data_len),
                 )
+                last_losses = losses
                 self.print_training_status(
                     losses=losses,
                 )
@@ -283,3 +1127,48 @@ class TrainEnv:
                 max_data_len=max_data_len,
                 accum_steps=accum_steps,
             )
+
+        elapsed = time.monotonic() - start_time
+        steps = self.model.iter_n - start_step
+        parts: list[Text] = [Text("")]
+        parts.extend(
+            pack_items(
+                "训练结束  ",
+                [
+                    Text(f"step {start_step} -> {self.model.iter_n}"),
+                    Text(f"新增 {steps} 步"),
+                    *(
+                        [
+                            Text(
+                                f"耗时 {elapsed:.1f}s ({steps / elapsed:.2f} step/s)"
+                            )
+                        ]
+                        if elapsed > 0 and steps > 0
+                        else ([Text(f"耗时 {elapsed:.1f}s")] if elapsed > 0 else [])
+                    ),
+                ],
+                CONSOLE.width,
+                10,
+            )
+        )
+        if last_losses is not None and "val" in last_losses:
+            parts.extend(
+                pack_items(
+                    "最终评估  ",
+                    [
+                        Text.assemble(
+                            ("train ", SUB_LABEL_STYLE),
+                            _format_metric(last_losses.get("train")),
+                        ),
+                        Text.assemble(
+                            ("val ", SUB_LABEL_STYLE),
+                            _format_metric(last_losses.get("val")),
+                        ),
+                    ],
+                    CONSOLE.width,
+                    10,
+                )
+            )
+        CONSOLE.print(Group(*parts), soft_wrap=True)
+        if self.writer is not None:
+            self.writer.flush()

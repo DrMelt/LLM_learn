@@ -4,6 +4,7 @@ from pathlib import Path
 import torch
 
 from llm_translator import LLMTranslatorModel
+from llm_translator.models.regularizer import weighted_latent_stats
 from shared.data import get_autoencode_batch, load_data_tensors
 from shared.device import DEVICE
 from shared.paths import DATA_BUFFER, PROJECT_ROOT
@@ -71,21 +72,20 @@ def main() -> None:
 
     with torch.no_grad():
         z, stop_prob, valid_hard = model.encode_efficient(x, has_padding=has_padding)
-        valid_z = z[valid_hard]
-        if valid_z.shape[0] < 2:
-            raise ValueError("有效高效向量不足，无法统计")
-        lengths = valid_hard.sum(dim=1).to(torch.float32)
-        std = valid_z.std(dim=0)
-        centered = valid_z - valid_z.mean(dim=0, keepdim=True)
-        covariance = centered.t() @ centered / (valid_z.shape[0] - 1)
-        eigenvalues = torch.linalg.eigvalsh(covariance).clamp_min(0)
+        soft_prefix = torch.cumprod(1.0 - stop_prob, dim=1)
+        std, corr, mean_sq, norm, cov = weighted_latent_stats(z, soft_prefix)
+        eigenvalues = torch.linalg.eigvalsh(cov).clamp_min(0)
         effective_dim = (eigenvalues.sum() ** 2) / (eigenvalues**2).sum().clamp_min(
             1e-12
         )
         off_diagonal = (
-            (covariance - torch.diag_embed(covariance.diagonal())).pow(2).mean()
+            (corr - torch.diag_embed(corr.diagonal())).pow(2).sum()
+            / (model.latent_dim * (model.latent_dim - 1))
         )
+        lengths = valid_hard.sum(dim=1).to(torch.float32)
+        weighted_len = soft_prefix.sum(dim=1).mean()
         valid_ratio = valid_hard.to(torch.float32).mean(dim=0)
+        soft_ratio = soft_prefix.mean(dim=0)
 
     print(
         f"数据: {args.split}, 条目 {len(data)}, 上下文长度 {block_size}, "
@@ -97,10 +97,14 @@ def main() -> None:
     )
     print(
         f"有效长度: 均值 {float(lengths.mean()):.2f}, "
-        f"最小 {float(lengths.min()):.0f}, 最大 {float(lengths.max()):.0f}"
+        f"最小 {float(lengths.min()):.0f}, 最大 {float(lengths.max()):.0f}, "
+        f"soft_len 期望 {float(weighted_len):.2f}"
     )
     print(f"停止概率均值: {float(stop_prob.mean()):.4f}")
-    print(f"协方差非对角平方均值: {float(off_diagonal):.4f}")
+    print(f"按位置中心化标准差 均值: {float(std.mean()):.4f}")
+    print(f"位置均值幅度 mean_sq: {float(mean_sq):.4f}")
+    print(f"范数均值: {float(norm):.4f}")
+    print(f"相关系数非对角平方均值: {float(off_diagonal):.4f}")
     print(f"有效维度: {float(effective_dim):.2f} / {model.latent_dim}")
     print(
         f"各维标准差 均值 {float(std.mean()):.4f} "
@@ -110,6 +114,10 @@ def main() -> None:
     print(
         f"前 {preview} 个位置的有效比例: "
         + " ".join(f"{float(v):.3f}" for v in valid_ratio[:preview])
+    )
+    print(
+        f"前 {preview} 个位置的 soft_prefix 权重: "
+        + " ".join(f"{float(v):.3f}" for v in soft_ratio[:preview])
     )
 
 

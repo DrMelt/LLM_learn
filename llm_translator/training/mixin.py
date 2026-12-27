@@ -3,6 +3,10 @@ import torch
 from shared.data import get_autoencode_batch, sample_batch_lengths
 from shared.model_base import LLM_ModelBase
 
+GRAD_CLIP_MAX_NORM: float = 30.0
+# 评估采样固定种子：同一评估配置每次构造同一评估批次，消除评估点间采样抖动
+EVAL_SAMPLE_SEED: int = 0
+
 
 class TranslatorTrainingMixin(LLM_ModelBase):
     """负责自编码训练、评估与长度价格更新，宿主模型提供前向与基础状态。"""
@@ -12,6 +16,8 @@ class TranslatorTrainingMixin(LLM_ModelBase):
     last_loss_metrics: dict[str, float | torch.Tensor]
     last_loss_terms: dict[str, torch.Tensor]
     last_train_metrics: dict[str, float | torch.Tensor]
+    last_grad_metrics: dict[str, float | torch.Tensor]
+    last_grad_step: int | None
     length_price: float
     eos_id: int
     # 大于 0 时每隔该步数在 train_step 中额外统计梯度贡献；0 表示关闭
@@ -98,7 +104,7 @@ class TranslatorTrainingMixin(LLM_ModelBase):
         named_params: list[tuple[str, torch.nn.Parameter]],
         term_totals: dict[str, torch.Tensor],
     ) -> dict[str, float]:
-        """在裁剪前统计分项梯度范数、与总梯度的余弦/投影占比及分模块梯度范数。"""
+        """统计裁剪前的分项梯度范数、余弦/投影占比与分模块梯度范数。"""
         metrics: dict[str, float] = {}
         term_vectors = list(term_totals.values())
         if term_vectors:
@@ -109,7 +115,6 @@ class TranslatorTrainingMixin(LLM_ModelBase):
             total = torch.zeros(0)
         total_sq = float(total.dot(total))
         total_norm = max(total_sq, 0.0) ** 0.5
-        metrics["grad_norm_total"] = total_norm
         for term_name, vector in term_totals.items():
             stem = term_name.removesuffix("_loss")
             norm = float(vector.norm())
@@ -155,44 +160,74 @@ class TranslatorTrainingMixin(LLM_ModelBase):
         if self.length_bucket_size > 0:
             first_bucket = (block_start - 1) // self.length_bucket_size
             last_bucket = (block_end - 1) // self.length_bucket_size
-            bucket_ids = (
-                [first_bucket + (last_bucket - first_bucket) // 2]
-                if eval_iters == 1
-                else [
+            bucket_count = last_bucket - first_bucket + 1
+            if eval_iters == 1:
+                bucket_ids = [first_bucket + (last_bucket - first_bucket) // 2]
+            elif eval_iters <= bucket_count:
+                # 迭代数不超过桶数时覆盖首尾桶并均匀抽样，保留长度极值
+                bucket_ids = [
                     first_bucket
-                    + (k * (last_bucket - first_bucket)) // (eval_iters - 1)
+                    + (k * (bucket_count - 1)) // (eval_iters - 1)
                     for k in range(eval_iters)
                 ]
-            )
-        # 训练/验证共用同一组长度采样，避免两套 split 的 loss 口径受长度差异干扰
-        batch_lengths: list[list[int]] = [
-            sample_batch_lengths(
-                batch_size=batch_size,
-                max_length=block_end,
-                bucket_size=self.length_bucket_size,
-                bucket=bucket_ids[k],
-                min_length=block_start,
-            )
-            for k in range(eval_iters)
-        ]
+            else:
+                # 迭代数超过桶数时均匀覆盖全部桶并尽量均分重复次数
+                bucket_ids = [
+                    first_bucket + (k * bucket_count) // eval_iters
+                    for k in range(eval_iters)
+                ]
+        # 每个长度桶按其覆盖长度数占总长度的比例分配权重，避免重复抽到的桶
+        # 权重翻倍导致评估均值偏向某些长度
+        bucket_counts: dict[int, int] = {}
+        for bucket in bucket_ids:
+            if bucket is not None:
+                bucket_counts[bucket] = bucket_counts.get(bucket, 0) + 1
+        weights: list[float] = []
+        for bucket in bucket_ids:
+            if bucket is None:
+                weights.append(1.0)
+                continue
+            low = max(bucket * self.length_bucket_size + 1, block_start)
+            high = min((bucket + 1) * self.length_bucket_size, block_end)
+            width = max(high - low + 1, 1)
+            weights.append(width / bucket_counts[bucket])
+        weight_sum = max(sum(weights), 1e-12)
+        # 每个评估批固定种子：长度、条目与片段起点均确定性复现，且训练与验证
+        # 共用同一采样序列，避免评估点间因随机采样产生的抖动
+        seeds = [EVAL_SAMPLE_SEED + k for k in range(eval_iters)]
+        batch_lengths: list[list[int]] = []
+        for k in range(eval_iters):
+            with torch.random.fork_rng(devices=[]):
+                torch.default_generator.manual_seed(seeds[k])
+                batch_lengths.append(
+                    sample_batch_lengths(
+                        batch_size=batch_size,
+                        max_length=block_end,
+                        bucket_size=self.length_bucket_size,
+                        bucket=bucket_ids[k],
+                        min_length=block_start,
+                    )
+                )
         data = {"train": train_data, "val": val_data}
         for split in ["train", "val"]:
-            losses = torch.zeros(eval_iters)
+            weighted_losses = torch.zeros(eval_iters, dtype=torch.float64)
             metric_totals: dict[str, torch.Tensor] = {}
             for k in range(eval_iters):
-                lengths = batch_lengths[k]
-                X, Y, has_padding, _ = get_autoencode_batch(
-                    data=data[split],
-                    block_size=block_end,
-                    batch_size=batch_size,
-                    pad_value=self.pad_id,
-                    return_padding=True,
-                    eos_id=self.eos_id,
-                    lengths=lengths,
-                )
+                with torch.random.fork_rng(devices=[]):
+                    torch.default_generator.manual_seed(seeds[k])
+                    X, Y, has_padding, _ = get_autoencode_batch(
+                        data=data[split],
+                        block_size=block_end,
+                        batch_size=batch_size,
+                        pad_value=self.pad_id,
+                        return_padding=True,
+                        eos_id=self.eos_id,
+                        lengths=batch_lengths[k],
+                    )
                 _, loss = self(X, Y, has_padding=has_padding)
                 assert loss is not None
-                losses[k] = loss.item()
+                weight = weights[k]
+                weighted_losses[k] = loss.item() * weight
                 for name, value in self.last_loss_metrics.items():
                     if isinstance(value, torch.Tensor):
                         metric = value.detach().double()
@@ -204,10 +239,10 @@ class TranslatorTrainingMixin(LLM_ModelBase):
                         metric_totals[name] = torch.zeros(
                             (), dtype=torch.float64, device=loss.device
                         )
-                    metric_totals[name] = metric_totals[name] + metric
-            out[split] = losses.mean()
+                    metric_totals[name] = metric_totals[name] + metric * weight
+            out[split] = (weighted_losses.sum() / weight_sum).to(torch.float32)
             for name, total in metric_totals.items():
-                out[f"{split}/{name}"] = (total / max(eval_iters, 1)).to(torch.float32)
+                out[f"{split}/{name}"] = (total / weight_sum).to(torch.float32)
         self.train()
         return out
 
@@ -223,7 +258,7 @@ class TranslatorTrainingMixin(LLM_ModelBase):
         """随机采样自编码片段，累积 ``accum_steps`` 个 micro-batch 后更新参数。
 
         ``grad_log_interval > 0`` 且本步（更新后的 ``iter_n``）是其倍数时，
-        额外按损失分项与模块组统计梯度贡献，写入 ``last_train_metrics``。
+        额外按损失分项与模块组统计梯度贡献，写入 ``last_grad_metrics``。
         """
         optimizer.zero_grad(set_to_none=True)
         named_params = list(self.named_parameters())
@@ -272,12 +307,27 @@ class TranslatorTrainingMixin(LLM_ModelBase):
                     totals=term_grad_totals,
                 )
             (loss / accum_steps).backward()
-        grad_metrics: dict[str, float] = {}
+        grad_metrics = (
+            self._collect_grad_metrics(named_params, term_grad_totals)
+            if collect_grads
+            else {}
+        )
+        pre_clip_norm = float(
+            torch.nn.utils.clip_grad_norm_(
+                self.parameters(), max_norm=GRAD_CLIP_MAX_NORM
+            )
+        )
         if collect_grads:
-            grad_metrics = self._collect_grad_metrics(named_params, term_grad_totals)
-        pre_clip_norm = torch.nn.utils.clip_grad_norm_(self.parameters(), max_norm=2.0)
-        if collect_grads:
-            grad_metrics["grad_norm_pre_clip"] = float(pre_clip_norm)
+            grad_metrics["grad_norm_pre_clip"] = pre_clip_norm
+            grad_metrics["grad_norm_post_clip"] = min(
+                pre_clip_norm, GRAD_CLIP_MAX_NORM
+            )
+            grad_metrics["grad_clip_max_norm"] = GRAD_CLIP_MAX_NORM
+            grad_metrics["grad_clipped"] = (
+                1.0 if pre_clip_norm > GRAD_CLIP_MAX_NORM * (1 + 1e-6) else 0.0
+            )
+            self.last_grad_metrics = grad_metrics
+            self.last_grad_step = self.iter_n + 1
         self.last_loss_terms = {}
         optimizer.step()
         scheduler.step()
@@ -286,5 +336,4 @@ class TranslatorTrainingMixin(LLM_ModelBase):
             name: (total / accum_steps).to(torch.float32)
             for name, total in metric_totals.items()
         }
-        self.last_train_metrics.update(grad_metrics)
         self.iter_n += 1

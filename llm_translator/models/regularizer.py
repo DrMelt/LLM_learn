@@ -2,9 +2,63 @@ import torch
 from torch import nn
 from torch.nn import functional as F
 
+_WEIGHT_EPS: float = 1e-6
+_VAR_EPS: float = 1e-4
+
+
+def weighted_latent_stats(
+    z: torch.Tensor, weights: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """计算软加权、按位置中心化的潜向量统计量。
+
+    ``weights`` 形状为 ``(B, L)``，按位置对样本加权（通常为 detach 后的
+    ``soft_prefix``）。统计前先在每个位置内减去批加权均值，避免把各位置
+    共有的模板均值误计入跨样本方差。返回 ``(std, corr, mean_sq, norm, cov)``：
+    - ``std``：逐维加权标准差（形状 ``(D,)``）
+    - ``corr``：逐维相关系数矩阵（形状 ``(D, D)``）
+    - ``mean_sq``：位置加权均值的均方幅度（按维度与总权重归一化）
+    - ``norm``：加权平均向量范数
+    - ``cov``：跨样本偏离的加权协方差矩阵（形状 ``(D, D)``）
+    """
+    w = weights.detach().to(dtype=z.dtype, device=z.device).clamp_min(0.0)
+    dim = z.shape[-1]
+    pos_weight = w.sum(dim=0)
+    pos_weight_sq = w.square().sum(dim=0)
+    pos_weight_safe = pos_weight.clamp_min(_WEIGHT_EPS)
+    pos_mean = (w.unsqueeze(-1) * z).sum(dim=0) / pos_weight_safe.unsqueeze(-1)
+    centered = z - pos_mean.unsqueeze(0)
+    total_weight = pos_weight.sum()
+    # 按位置加权去均值后，无偏加权协方差的有效分母
+    bias = (pos_weight_sq / pos_weight_safe).sum()
+    denom = (total_weight - bias).clamp_min(_WEIGHT_EPS)
+    cov = (
+        (centered * w.unsqueeze(-1)).reshape(-1, dim).T
+        @ centered.reshape(-1, dim)
+        / denom
+    )
+    std = torch.sqrt(cov.diagonal().clamp_min(0.0) + _VAR_EPS)
+    corr = (cov / (std[:, None] * std[None, :])).clamp(-1.0, 1.0)
+    mean_sq = (pos_weight * pos_mean.pow(2).sum(dim=-1)).sum() / (
+        total_weight.clamp_min(_WEIGHT_EPS) * dim
+    )
+    norm = (w * z.norm(dim=-1)).sum() / total_weight.clamp_min(_WEIGHT_EPS)
+    return std, corr, mean_sq, norm, cov
+
 
 class EfficientVectorRegularizer(nn.Module):
-    """对有效高效向量做方差下限、协方差解耦与范数约束。"""
+    """对高效向量做软加权、按位置中心化的方差下限、解耦与尺度约束。
+
+    以 detach 后的 ``soft_prefix`` 为逐位置样本权重，在位置内中心化后的
+    跨样本偏离上统计：``variance`` 为逐维标准差低于目标的 hinge，``covariance``
+    为相关矩阵非对角平方均值（促进维度解耦），``mean_sq`` 约束位置均值幅度，
+    ``norm`` 约束整体范数。前向返回 ``(total, variance, covariance, mean_sq, norm)``。
+    """
+
+    variance_weight: float = 0.5
+    covariance_weight: float = 0.5
+    mean_weight: float = 0.0
+    norm_weight: float = 0.0
+    variance_target: float = 0.5
 
     def __init__(
         self,
@@ -12,34 +66,37 @@ class EfficientVectorRegularizer(nn.Module):
         covariance_weight: float,
         norm_weight: float,
         variance_target: float,
+        mean_weight: float = 0.0,
     ):
         super().__init__()
         self.variance_weight = variance_weight
         self.covariance_weight = covariance_weight
+        self.mean_weight = mean_weight
         self.norm_weight = norm_weight
         self.variance_target = variance_target
 
     def forward(
-        self, z: torch.Tensor, valid_mask: torch.Tensor
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-        valid_z = z[valid_mask]
-        if valid_z.shape[0] < 2:
-            zero = z.new_zeros(())
-            return zero, zero, zero, zero
-
-        std = torch.sqrt(valid_z.var(dim=0, unbiased=False) + 1e-4)
+        self, z: torch.Tensor, weights: torch.Tensor
+    ) -> tuple[
+        torch.Tensor,
+        torch.Tensor,
+        torch.Tensor,
+        torch.Tensor,
+        torch.Tensor,
+    ]:
+        std, corr, mean_sq, norm, _ = weighted_latent_stats(z, weights)
         variance = F.relu(self.variance_target - std).mean()
-
-        centered = valid_z - valid_z.mean(dim=0, keepdim=True)
-        covariance = centered.t() @ centered / (valid_z.shape[0] - 1)
-        off_diagonal = covariance - torch.diag_embed(covariance.diagonal())
-        covariance_loss = off_diagonal.pow(2).sum() / z.shape[-1]
-
-        norm = valid_z.norm(dim=-1).mean()
-
+        dim = z.shape[-1]
+        off_diagonal = corr - torch.diag_embed(corr.diagonal())
+        covariance = (
+            off_diagonal.pow(2).sum() / (dim * (dim - 1))
+            if dim > 1
+            else z.new_zeros(())
+        )
         total = (
             self.variance_weight * variance
-            + self.covariance_weight * covariance_loss
+            + self.covariance_weight * covariance
+            + self.mean_weight * mean_sq
             + self.norm_weight * norm
         )
-        return total, variance, covariance_loss, norm
+        return total, variance, covariance, mean_sq, norm

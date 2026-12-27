@@ -32,10 +32,11 @@ class LLMTranslatorModel(TranslatorTrainingMixin):
         max_data_len: int,
         stop_threshold: float = 0.5,
         length_price: float = 0.5,
-        latent_variance_weight: float = 0.1,
-        latent_covariance_weight: float = 0.01,
+        latent_variance_weight: float = 0.5,
+        latent_covariance_weight: float = 0.5,
+        latent_mean_weight: float = 0.2,
         latent_norm_weight: float = 0.0,
-        variance_target: float = 0.2,
+        variance_target: float = 0.5,
         eos_weight: float = 1.0,
         prior_n_layer: int = 4,
         prior_mse_weight: float = 0.1,
@@ -77,6 +78,8 @@ class LLMTranslatorModel(TranslatorTrainingMixin):
         self.last_loss_metrics: dict[str, float | torch.Tensor] = {}
         self.last_loss_terms: dict[str, torch.Tensor] = {}
         self.last_train_metrics: dict[str, float | torch.Tensor] = {}
+        self.last_grad_metrics: dict[str, float | torch.Tensor] = {}
+        self.last_grad_step: int | None = None
 
         self.human_embedding: nn.Embedding = nn.Embedding(
             vocab_map.max_vocab_size, n_embd
@@ -128,6 +131,7 @@ class LLMTranslatorModel(TranslatorTrainingMixin):
             covariance_weight=latent_covariance_weight,
             norm_weight=latent_norm_weight,
             variance_target=variance_target,
+            mean_weight=latent_mean_weight,
         )
 
         self.apply(self._init_weights)
@@ -364,6 +368,7 @@ class LLMTranslatorModel(TranslatorTrainingMixin):
             logits=logits,
             targets=targets,
             stop_prob=stop_prob,
+            soft_prefix=cross_mask,
             valid_hard=valid_hard,
             soft_len=soft_len,
             z=z,

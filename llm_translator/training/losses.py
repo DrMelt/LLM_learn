@@ -136,6 +136,7 @@ def compute_losses(
     logits: torch.Tensor,
     targets: torch.Tensor,
     stop_prob: torch.Tensor,
+    soft_prefix: torch.Tensor,
     valid_hard: torch.Tensor,
     soft_len: torch.Tensor,
     z: torch.Tensor,
@@ -155,8 +156,8 @@ def compute_losses(
     指标命名约定：
     - 带 ``_loss`` 后缀的是加权后参与 ``total_loss`` 的贡献项；
     - 不带后缀的原始统计量（``content_ce``、``eos_ce``、``var``、``cov``、
-      ``norm``、``prior_mse``、``prior_stop``、``prior_stop_acc``）未乘权重，
-      仅用于诊断。
+      ``mean_sq``、``norm``、``prior_mse``、``prior_stop``、``prior_stop_acc``）
+      未乘权重，仅用于诊断。
 
     第三个返回值 ``loss_terms`` 是未 detach 的四大分项（``token_loss``、
     ``length_loss``、``reg_loss``、``prior_loss``），它们之和即 ``total_loss``，
@@ -184,9 +185,10 @@ def compute_losses(
     # 期望长度对每个位置的停止概率可微，直接作为长度成本
     length_loss = length_price * expected_len / max_latent_len
 
-    reg_loss, variance, covariance, norm = regularizer(z, valid_hard)
+    reg_loss, variance, covariance, mean_sq, norm = regularizer(z, soft_prefix)
     reg_var_loss = regularizer.variance_weight * variance
     reg_cov_loss = regularizer.covariance_weight * covariance
+    reg_mean_loss = regularizer.mean_weight * mean_sq
     reg_norm_loss = regularizer.norm_weight * norm
     prior_loss, prior_mse, prior_stop, prior_stop_acc = prior_losses(
         prior,
@@ -200,7 +202,6 @@ def compute_losses(
     prior_stop_loss = prior_stop_weight * prior_stop
 
     total_loss = token_loss + length_loss + reg_loss + prior_loss
-    length_cost = length_loss.detach()
     reward_mean = -(
         sample_token_ce.detach().mean()
         + length_price * valid_len.mean() / max_latent_len
@@ -212,15 +213,16 @@ def compute_losses(
         "content_loss": content_loss.detach(),
         "eos_loss": eos_loss.detach(),
         "length_loss": length_loss.detach(),
-        "length_cost": length_cost,
         "reward": reward_mean,
         "price": float(length_price),
         "reg_loss": reg_loss.detach(),
         "reg_var_loss": reg_var_loss.detach(),
         "reg_cov_loss": reg_cov_loss.detach(),
+        "reg_mean_loss": reg_mean_loss.detach(),
         "reg_norm_loss": reg_norm_loss.detach(),
         "var": variance.detach(),
         "cov": covariance.detach(),
+        "mean_sq": mean_sq.detach(),
         "norm": norm.detach(),
         "prior_loss": prior_loss.detach(),
         "prior_mse": prior_mse.detach(),
@@ -231,8 +233,18 @@ def compute_losses(
         "valid_len": valid_len.mean().detach(),
         "expected_len": expected_len.detach(),
         "stop_prob": stop_prob.detach().mean(),
+        "mask_strength": float(prior_mask_strength),
         "total_loss": total_loss.detach(),
     }
+    # 权重为 0 的加权项恒为 0，不进入状态表以免占用可读空间
+    if regularizer.variance_weight == 0.0:
+        metrics.pop("reg_var_loss")
+    if regularizer.covariance_weight == 0.0:
+        metrics.pop("reg_cov_loss")
+    if regularizer.mean_weight == 0.0:
+        metrics.pop("reg_mean_loss")
+    if regularizer.norm_weight == 0.0:
+        metrics.pop("reg_norm_loss")
     loss_terms: dict[str, torch.Tensor] = {
         "token_loss": token_loss,
         "length_loss": length_loss,
