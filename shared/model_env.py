@@ -101,7 +101,7 @@ def _format_metric(
         return Text(f"{'--':>{width}}", style="bright_black")
     number = _metric_value(value)
     if not math.isfinite(number):
-        return Text(f"{str(number):>{width}}", style="bold red")
+        return Text(f"{number!s:>{width}}", style="bold red")
     return Text(f"{number:{width}.{digits}e}")
 
 
@@ -115,7 +115,7 @@ def _format_signed(
         return Text(f"{'--':>{width}}", style="bright_black")
     number = _metric_value(value)
     if not math.isfinite(number):
-        return Text(f"{str(number):>{width}}", style="bold red")
+        return Text(f"{number!s:>{width}}", style="bold red")
     style = "bright_black" if abs(number) < 1e-4 else ""
     return Text(f"{number:+{width}.{digits}e}", style=style)
 
@@ -464,11 +464,6 @@ def _status_grad_block(
         grad_table.width = table_width
         parts.append(grad_table)
     parts.extend(_grad_group_summary(grad_metrics, width, compact=compact))
-    note = (
-        "cos 为分项梯度与总梯度的余弦；proj_share（窄终端为 share）为分项在"
-        "总梯度上的投影占比，各分项之和≈1，单项可超过 1。"
-    )
-    parts.extend(wrap_text(Text(note, style=NOTE_STYLE), width))
     return parts
 
 
@@ -891,7 +886,6 @@ class TrainEnv:
 
         notes = self._status_notes(
             current_step=current_step,
-            train_metrics=train_metrics,
             width=width,
             show_train=show_train,
         )
@@ -904,18 +898,12 @@ class TrainEnv:
         self,
         *,
         current_step: int,
-        train_metrics: dict[str, float | torch.Tensor],
         width: int,
         show_train: bool = True,
     ) -> list[Text]:
         """生成状态块脚注：解释列口径与当前预热超参数。"""
         lines: list[str] = []
-        if show_train and train_metrics:
-            lines.append(
-                "Train-step 为上一训练步随机采样指标，训练侧超参数可能处于预热；"
-                "Eval/* 为评估模式下按目标超参数多次采样的均值。"
-            )
-        elif show_train and current_step == 0:
+        if show_train and current_step == 0:
             lines.append("step 0 尚无训练步指标，Train-step 列显示 --。")
         price = getattr(self.model, "length_price", None)
         price_warmup = getattr(self.model, "length_price_warmup_iters", 0)

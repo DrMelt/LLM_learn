@@ -1,12 +1,13 @@
 import argparse
 import pickle
 from pathlib import Path
+from typing import cast
 
 import torch
 from rich.cells import cell_len
 from rich.text import Text
 
-from shared import model_env
+from shared import model_env, module
 from shared.data import CharacterMapper
 from shared.device import DEVICE
 from shared.paths import DATA_BUFFER, PROJECT_ROOT
@@ -220,42 +221,53 @@ def _print_launch_info(args: argparse.Namespace, train_env: model_env.TrainEnv) 
     model = train_env.model
     model_rows: list[tuple[str, str]] = []
     if isinstance(model, LLMTranslatorModel):
-        head = model.encoder_blocks[0].self_attention.num_heads if len(
-            model.encoder_blocks
-        ) else "-"
+        encoder_blocks = cast(
+            list[module.BidirectionalAttentionBlock], list(model.encoder_blocks)
+        )
+        head = encoder_blocks[0].self_attention.num_heads if encoder_blocks else "-"
         model_rows.extend(
             [
                 (
                     "n_embd",
-                    f"n_embd={model.n_embd}  latent_dim={model.latent_dim}  "
-                    f"head_nums={head}",
+                    (
+                        f"n_embd={model.n_embd}  latent_dim={model.latent_dim}  "
+                        f"head_nums={head}"
+                    ),
                 ),
                 (
                     "layers",
-                    f"encoder={len(model.encoder_blocks)}  "
-                    f"latent_decoder={len(model.latent_decoder_blocks)}  "
-                    f"decoder={len(model.decoder_blocks)}  "
-                    f"prior={len(model.prior.blocks)}",
+                    (
+                        f"encoder={len(model.encoder_blocks)}  "
+                        f"latent_decoder={len(model.latent_decoder_blocks)}  "
+                        f"decoder={len(model.decoder_blocks)}  "
+                        f"prior={len(model.prior.blocks)}"
+                    ),
                 ),
                 (
                     "lengths",
-                    f"max_data_len={model.max_data_len}  "
-                    f"max_latent_len={model.max_latent_len}  "
-                    f"stop_threshold={model.stop_threshold}",
+                    (
+                        f"max_data_len={model.max_data_len}  "
+                        f"max_latent_len={model.max_latent_len}  "
+                        f"stop_threshold={model.stop_threshold}"
+                    ),
                 ),
                 (
                     "weights",
-                    f"eos={model.eos_weight}  "
-                    f"prior_mse={model.prior_mse_weight}  "
-                    f"prior_stop={model.prior_stop_weight}",
+                    (
+                        f"eos={model.eos_weight}  "
+                        f"prior_mse={model.prior_mse_weight}  "
+                        f"prior_stop={model.prior_stop_weight}"
+                    ),
                 ),
                 (
                     "regularizer",
-                    f"var={model.regularizer.variance_weight}  "
-                    f"cov={model.regularizer.covariance_weight}  "
-                    f"mean={model.regularizer.mean_weight}  "
-                    f"norm={model.regularizer.norm_weight}  "
-                    f"var_target={model.regularizer.variance_target}",
+                    (
+                        f"var={model.regularizer.variance_weight}  "
+                        f"cov={model.regularizer.covariance_weight}  "
+                        f"mean={model.regularizer.mean_weight}  "
+                        f"norm={model.regularizer.norm_weight}  "
+                        f"var_target={model.regularizer.variance_target}"
+                    ),
                 ),
             ]
         )
@@ -269,33 +281,45 @@ def _print_launch_info(args: argparse.Namespace, train_env: model_env.TrainEnv) 
     train_rows: list[tuple[str, str]] = [
         (
             "batch",
-            f"batch_size={args.batch_size}  accum_steps={args.accum_steps}  "
-            f"effective_batch={effective_batch}",
+            (
+                f"batch_size={args.batch_size}  accum_steps={args.accum_steps}  "
+                f"effective_batch={effective_batch}"
+            ),
         ),
         (
             "eval",
-            f"eval_interval={args.eval_interval}  eval_iters={args.eval_iters}  "
-            f"eval_batch_size={args.eval_batch_size}",
+            (
+                f"eval_interval={args.eval_interval}  eval_iters={args.eval_iters}  "
+                f"eval_batch_size={args.eval_batch_size}"
+            ),
         ),
         (
             "schedule",
-            f"max_steps={args.max_steps or 'inf'}  save_iters={args.save_iters}  "
-            f"warmup_iters={args.warmup_iters}",
+            (
+                f"max_steps={args.max_steps or 'inf'}  save_iters={args.save_iters}  "
+                f"warmup_iters={args.warmup_iters}"
+            ),
         ),
         (
             "data",
-            f"max_data_len={args.max_data_len}  data_limit={args.data_limit or 'all'}  "
-            f"length_bucket_size={args.length_bucket_size}",
+            (
+                f"max_data_len={args.max_data_len}  data_limit={args.data_limit or 'all'}  "
+                f"length_bucket_size={args.length_bucket_size}"
+            ),
         ),
         (
             "length_price",
-            f"target={args.length_price}  "
-            f"warmup_iters={args.length_price_warmup_iters}",
+            (
+                f"target={args.length_price}  "
+                f"warmup_iters={args.length_price_warmup_iters}"
+            ),
         ),
         (
             "mask_strength",
-            f"target={args.prob_mask_strength}  "
-            f"warmup_iters={args.prob_mask_strength_warmup_iters}",
+            (
+                f"target={args.prob_mask_strength}  "
+                f"warmup_iters={args.prob_mask_strength_warmup_iters}"
+            ),
         ),
         (
             "grad_log",

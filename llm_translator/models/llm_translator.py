@@ -78,7 +78,7 @@ class LLMTranslatorModel(TranslatorTrainingMixin):
         self.last_loss_metrics: dict[str, float | torch.Tensor] = {}
         self.last_loss_terms: dict[str, torch.Tensor] = {}
         self.last_train_metrics: dict[str, float | torch.Tensor] = {}
-        self.last_grad_metrics: dict[str, float | torch.Tensor] = {}
+        self.last_grad_metrics: dict[str, float] = {}
         self.last_grad_step: int | None = None
 
         self.human_embedding: nn.Embedding = nn.Embedding(

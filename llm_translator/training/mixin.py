@@ -16,7 +16,7 @@ class TranslatorTrainingMixin(LLM_ModelBase):
     last_loss_metrics: dict[str, float | torch.Tensor]
     last_loss_terms: dict[str, torch.Tensor]
     last_train_metrics: dict[str, float | torch.Tensor]
-    last_grad_metrics: dict[str, float | torch.Tensor]
+    last_grad_metrics: dict[str, float]
     last_grad_step: int | None
     length_price: float
     eos_id: int
