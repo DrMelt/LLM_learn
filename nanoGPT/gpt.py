@@ -141,7 +141,7 @@ if __name__ == "__main__":
     ]
 
     # print the number of parameters in the model
-    print(sum(p.numel() for p in model.parameters()) / 1e6, "M parameters")
+    print(f"{sum(p.numel() for p in model.parameters()) / 1e6:.2f} M parameters")
 
     # create a PyTorch optimizer
     optimizer = torch.optim.AdamW(model.parameters(), lr=learning_rate)
@@ -161,7 +161,7 @@ if __name__ == "__main__":
                 )
 
                 print(
-                    f"step {iter_n}:\t train loss {losses['train']:.4f},\t val loss {losses['val']:.4f}"
+                    f"step {iter_n}:\t train loss {losses['train']:.2f},\t val loss {losses['val']:.2f}"
                 )
                 writer.add_scalar("Loss/train", losses["train"], iter_n)
                 writer.add_scalar("Loss/val", losses["val"], iter_n)

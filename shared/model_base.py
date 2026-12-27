@@ -33,6 +33,7 @@ class LLM_ModelBase(nn.Module):
         optimizer: torch.optim.Optimizer,
         scheduler: torch.optim.lr_scheduler.LRScheduler,
         accum_steps: int = 1,
+        grad_scaler: torch.amp.GradScaler | None = None,
     ) -> None:
         raise NotImplementedError("train_step method must be implemented in subclass")
 

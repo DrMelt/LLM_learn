@@ -79,13 +79,15 @@ def stop_after_hazard_bce(
     ``stop_prob`` 计算 BCE 并求和，再对 batch 取平均；准确率以同一到达概率
     加权。
     """
+    # 软目标与 hazard logits 在 FP32 中计算，避免混合精度 autocast 下目标概率被量化
+    stop_logits = stop_logits.float()
     batch_size, length = stop_logits.shape
     if batch_size == 0 or length <= 1:
         zero = stop_logits.new_zeros(())
         return zero, zero
 
     stop_prob = (
-        stop_prob.detach().to(device=stop_logits.device, dtype=stop_logits.dtype)
+        stop_prob.detach().to(device=stop_logits.device, dtype=torch.float32)
     ).clamp(0.0, 1.0)
     target_prob = stop_prob[:, 1:]
     reach_weight = survival_prefix(stop_prob)[:, :-1]

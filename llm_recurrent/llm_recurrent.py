@@ -169,8 +169,11 @@ class LLMRecurrentModel(LLM_ModelBase):
         optimizer: torch.optim.Optimizer,
         scheduler: torch.optim.lr_scheduler.LRScheduler,
         accum_steps: int = 1,
+        grad_scaler: torch.amp.GradScaler | None = None,
     ) -> None:
         """随机采样上下文长度，累积 ``accum_steps`` 个 micro-batch 后执行一次参数更新。"""
+        # 尚未接入混合精度训练，保留参数以兼容 TrainEnv 的统一调用
+        _ = grad_scaler
         optimizer.zero_grad(set_to_none=True)
         for _ in range(accum_steps):
             data_sample_len = random.randint(1, max_data_len)

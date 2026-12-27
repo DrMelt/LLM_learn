@@ -68,8 +68,9 @@ GRAD_GROUP_ORDER: tuple[str, ...] = (
     "latent",
     "prior",
 )
-METRIC_WIDTH: int = 10
-SIGNED_WIDTH: int = 11
+METRIC_WIDTH: int = 9
+SIGNED_WIDTH: int = 9
+METRIC_DIGITS: int = 2
 # 状态块之间与脚注前使用的视觉分隔
 BLANK_LINE: Text = Text("")
 LABEL_STYLE: str = "bold cyan"
@@ -94,7 +95,7 @@ def _metric_value(value: float | torch.Tensor | None, default: float = 0.0) -> f
 def _format_metric(
     value: float | torch.Tensor | None,
     width: int = METRIC_WIDTH,
-    digits: int = 4,
+    digits: int = METRIC_DIGITS,
 ) -> Text:
     """把指标值格式化为等宽科学计数法，缺失值显示为 ``--``，非有限值标红。"""
     if value is None:
@@ -108,7 +109,7 @@ def _format_metric(
 def _format_signed(
     value: float | torch.Tensor | None,
     width: int = SIGNED_WIDTH,
-    digits: int = 4,
+    digits: int = METRIC_DIGITS,
 ) -> Text:
     """格式化带符号指标（余弦/投影占比），使用中性配色避免好坏暗示。"""
     if value is None:
@@ -324,12 +325,8 @@ def pack_items(
 def _grad_norm_summary(
     grad_metrics: dict[str, float | torch.Tensor],
     width: int,
-    *,
-    compact: bool = False,
 ) -> list[Text]:
     """生成裁剪前后梯度范数与是否触发裁剪的摘要行，按宽度换行。"""
-    value_width = 9 if compact else METRIC_WIDTH
-    digits = 3 if compact else 4
     pre = grad_metrics.get("grad_norm_pre_clip")
     if pre is None:
         pre = grad_metrics.get("grad_norm_total")
@@ -341,14 +338,14 @@ def _grad_norm_summary(
         items.append(
             Text.assemble(
                 ("裁剪前 ", SUB_LABEL_STYLE),
-                _format_metric(pre, width=value_width, digits=digits),
+                _format_metric(pre),
             )
         )
     if post is not None:
         items.append(
             Text.assemble(
                 ("裁剪后 ", SUB_LABEL_STYLE),
-                _format_metric(post, width=value_width, digits=digits),
+                _format_metric(post),
             )
         )
     if limit is not None:
@@ -364,30 +361,59 @@ def _grad_norm_summary(
     return pack_items("总梯度范数  ", items, width, 12)
 
 
-def _grad_group_summary(
+def _status_grad_group_tables(
     grad_metrics: dict[str, float | torch.Tensor],
     width: int,
-    *,
-    compact: bool = False,
-) -> list[Text]:
-    """生成分模块梯度范数，按终端宽度自动换行。"""
+) -> list[Table]:
+    """构建分模块梯度范数表：模块为列标题，``norm`` 作为行标题。
+
+    终端过窄时按列拆分为多张表，避免截断数值。
+    """
     groups = _grad_group_names(grad_metrics)
     if not groups:
         return []
-    value_width = 9 if compact else METRIC_WIDTH
-    digits = 3 if compact else 4
-    items = [
-        Text.assemble(
-            (f"{label} ", SUB_LABEL_STYLE),
-            _format_metric(
-                grad_metrics.get(f"grad_group_{label}_norm"),
-                width=value_width,
-                digits=digits,
-            ),
-        )
+    entries = [
+        (label, _format_metric(grad_metrics.get(f"grad_group_{label}_norm")))
         for label in groups
     ]
-    return pack_items("分模块范数  ", items, width, 12)
+
+    def build_table(
+        items: list[tuple[str, Text]],
+        title: str | None,
+        padding: tuple[int, int],
+    ) -> Table:
+        table = _new_status_table(
+            Text(title, style=SUB_LABEL_STYLE) if title else None,
+            padding=padding,
+        )
+        table.add_column("", no_wrap=True)
+        for label, _ in items:
+            table.add_column(label, justify="right", no_wrap=True)
+        table.add_row(
+            Text("norm", style="cyan"),
+            *(value for _, value in items),
+        )
+        return table
+
+    padding: tuple[int, int] = (0, 1)
+    if _natural_width(build_table(entries, None, padding)) > width:
+        padding = (0, 0)
+
+    chunks: list[list[tuple[str, Text]]] = []
+    current: list[tuple[str, Text]] = []
+    for entry in entries:
+        candidate = [*current, entry]
+        if current and _natural_width(build_table(candidate, None, padding)) > width:
+            chunks.append(current)
+            current = [entry]
+        else:
+            current = candidate
+    if current:
+        chunks.append(current)
+    return [
+        build_table(chunk, "分模块范数" if index == 0 else None, padding)
+        for index, chunk in enumerate(chunks)
+    ]
 
 
 def _status_grad_table(
@@ -397,7 +423,7 @@ def _status_grad_table(
 ) -> Table | None:
     """构建梯度诊断表：逐分项给出范数、余弦与投影占比。
 
-    ``compact=True`` 时缩短表头与数值精度，确保 40 列终端不截断指数。
+    ``compact=True`` 时缩短表头与内边距，确保 40 列终端不截断指数。
     """
     stems = _grad_term_stems(grad_metrics)
     if not stems:
@@ -408,21 +434,10 @@ def _status_grad_table(
         table.add_column("norm", justify="right", no_wrap=True)
         table.add_column("cos", justify="right", no_wrap=True)
         table.add_column("share", justify="right", no_wrap=True)
-        for stem in stems:
-            table.add_row(
-                Text(stem),
-                _format_metric(grad_metrics.get(f"grad_{stem}_norm"), width=9, digits=3),
-                _format_signed(
-                    grad_metrics.get(f"grad_{stem}_cos"), width=10, digits=3
-                ),
-                _format_signed(
-                    grad_metrics.get(f"grad_{stem}_share"), width=10, digits=3
-                ),
-            )
-        return table
-    table.add_column("norm", justify="right", no_wrap=True)
-    table.add_column("cos", justify="right", no_wrap=True)
-    table.add_column("proj_share", justify="right", no_wrap=True)
+    else:
+        table.add_column("norm", justify="right", no_wrap=True)
+        table.add_column("cos", justify="right", no_wrap=True)
+        table.add_column("proj_share", justify="right", no_wrap=True)
     for stem in stems:
         table.add_row(
             Text(stem),
@@ -440,7 +455,7 @@ def _status_grad_block(
     *,
     current_step: int | None = None,
 ) -> list[Table | Text]:
-    """构建完整梯度诊断区：标题、范数摘要、逐分项表与说明。"""
+    """构建完整梯度诊断区：标题、范数摘要、逐分项表与分模块表。"""
     if not grad_metrics:
         return []
     heading = Text.assemble(("梯度诊断", "bold"))
@@ -452,18 +467,17 @@ def _status_grad_block(
                 style=NOTE_STYLE,
             )
     grad_table = _status_grad_table(grad_metrics)
-    compact = False
     if grad_table is not None and _natural_width(grad_table) > width:
         grad_table = _status_grad_table(grad_metrics, compact=True)
-        compact = True
     parts: list[Table | Text] = []
     parts.extend(wrap_text(heading, width))
-    parts.extend(_grad_norm_summary(grad_metrics, width, compact=compact))
+    parts.extend(_grad_norm_summary(grad_metrics, width))
     if grad_table is not None:
-        table_width = _natural_width(grad_table)
-        grad_table.width = table_width
+        grad_table.width = _natural_width(grad_table)
         parts.append(grad_table)
-    parts.extend(_grad_group_summary(grad_metrics, width, compact=compact))
+    for group_table in _status_grad_group_tables(grad_metrics, width):
+        group_table.width = _natural_width(group_table)
+        parts.append(group_table)
     return parts
 
 
@@ -522,6 +536,8 @@ class TrainEnv:
         self.model: LLM_ModelBase | None = None
         self.optimizer: torch.optim.Optimizer | None = None
         self.scheduler: LRScheduler | None = None
+        self.precision: str = "fp32"
+        self.grad_scaler: torch.amp.GradScaler | None = None
         self.writer: SummaryWriter | None = None
         self.train_data: list[torch.Tensor] | None = None
         self.val_data: list[torch.Tensor] | None = None
@@ -561,9 +577,27 @@ class TrainEnv:
         cos_T_0: int,
         cos_T_mult: int,
         cos_eta_min: float,
+        precision: str = "fp32",
+        fp16_init_scale: float = 1024.0,
     ) -> tuple[torch.optim.Optimizer, LRScheduler]:
-        """设置优化器和学习率调度器"""
+        """设置优化器、学习率调度器与混合精度状态"""
         assert self.model is not None, "Model is not set"
+        if precision not in ("fp32", "bf16", "fp16"):
+            raise ValueError(f"不支持的精度: {precision}")
+        if precision == "fp16" and fp16_init_scale <= 0:
+            raise ValueError("fp16_init_scale 必须大于 0")
+
+        self.precision = precision
+        if hasattr(self.model, "precision"):
+            setattr(self.model, "precision", precision)
+        if precision == "fp16":
+            self.grad_scaler = torch.amp.GradScaler(
+                self.device.type,
+                init_scale=fp16_init_scale,
+                enabled=True,
+            )
+        else:
+            self.grad_scaler = None
 
         self.optimizer = torch.optim.AdamW(self.model.parameters(), lr=learning_rate)
 
@@ -617,14 +651,26 @@ class TrainEnv:
         assert self.optimizer is not None, "Optimizer is not set"
         assert self.scheduler is not None, "Scheduler is not set"
 
-        self.model.train_step(
-            data=self.train_data,
-            max_data_len=max_data_len,
-            batch_size=batch_size,
-            optimizer=self.optimizer,
-            scheduler=self.scheduler,
-            accum_steps=accum_steps,
-        )
+        if self.grad_scaler is not None:
+            self.model.train_step(
+                data=self.train_data,
+                max_data_len=max_data_len,
+                batch_size=batch_size,
+                optimizer=self.optimizer,
+                scheduler=self.scheduler,
+                accum_steps=accum_steps,
+                grad_scaler=self.grad_scaler,
+            )
+        else:
+            # 保持对尚未接受 grad_scaler 的旧模型的兼容
+            self.model.train_step(
+                data=self.train_data,
+                max_data_len=max_data_len,
+                batch_size=batch_size,
+                optimizer=self.optimizer,
+                scheduler=self.scheduler,
+                accum_steps=accum_steps,
+            )
 
     def evaluate_model(
         self,
@@ -719,14 +765,12 @@ class TrainEnv:
 
         width = CONSOLE.width
         compact = width < 48
-        digits = 3 if compact else 4
-        metric_width = 9 if compact else METRIC_WIDTH
 
         lr = self.scheduler.get_last_lr()[0]
         lr_text = (
-            f"{float(lr):{metric_width}.{digits}e}"
+            f"{float(lr):{METRIC_WIDTH}.{METRIC_DIGITS}e}"
             if lr is not None
-            else f"{'N/A':>{metric_width}}"
+            else f"{'N/A':>{METRIC_WIDTH}}"
         )
         current_step = self.model.iter_n
         title = Text.assemble(
@@ -773,7 +817,9 @@ class TrainEnv:
             with_eval: bool,
             table_title: Text | None,
         ) -> Table:
-            table = _new_status_table(table_title, padding=(0, 0) if compact else (0, 1))
+            table = _new_status_table(
+                table_title, padding=(0, 0) if compact else (0, 1)
+            )
             table.add_column("metric", style="cyan", no_wrap=True)
             if with_train:
                 table.add_column("Train-step", justify="right", no_wrap=True)
@@ -795,14 +841,7 @@ class TrainEnv:
                 cells: list[Text] = [Text(label, style=style)]
                 if with_train:
                     cells.append(
-                        _styled(
-                            _format_metric(
-                                train_metrics.get(name),
-                                width=metric_width,
-                                digits=digits,
-                            ),
-                            style,
-                        )
+                        _styled(_format_metric(train_metrics.get(name)), style)
                     )
                 if with_eval:
                     train_value, val_value = (
@@ -810,20 +849,8 @@ class TrainEnv:
                         if eval_values is not None
                         else (losses.get(f"train/{name}"), losses.get(f"val/{name}"))
                     )
-                    cells.append(
-                        _styled(
-                            _format_metric(
-                                train_value, width=metric_width, digits=digits
-                            ),
-                            style,
-                        )
-                    )
-                    cells.append(
-                        _styled(
-                            _format_metric(val_value, width=metric_width, digits=digits),
-                            style,
-                        )
-                    )
+                    cells.append(_styled(_format_metric(train_value), style))
+                    cells.append(_styled(_format_metric(val_value), style))
                 table.add_row(*cells, end_section=end_section)
 
             add_row(

@@ -42,6 +42,16 @@ def _resolve_attn_mask(
     return mask_bias(key_mask, strength=key_mask_strength)
 
 
+def _match_mask_dtype(
+    attn_mask: torch.Tensor | None,
+    dtype: torch.dtype,
+) -> torch.Tensor | None:
+    """浮点加性掩码需与 query 同 dtype，布尔掩码保持不变。"""
+    if attn_mask is None or attn_mask.dtype == torch.bool or attn_mask.dtype == dtype:
+        return attn_mask
+    return attn_mask.to(dtype=dtype)
+
+
 class CrossAttentionHead(nn.Module):
     """序列 a 直接作为 key 与 value 的单头跨序列注意力。"""
 
@@ -95,7 +105,10 @@ class CausalSelfAttention(nn.Module):
         q = _split_heads(q, self.num_heads, self.head_size)
         k = _split_heads(k, self.num_heads, self.head_size)
         v = _split_heads(v, self.num_heads, self.head_size)
-        attn_mask = _resolve_attn_mask(attn_mask, key_mask, key_mask_strength)
+        attn_mask = _match_mask_dtype(
+            _resolve_attn_mask(attn_mask, key_mask, key_mask_strength),
+            q.dtype,
+        )
         if attn_mask is not None and is_causal:
             causal_mask = _causal_mask(T, T, x.device, attn_mask.dtype)
             if attn_mask.dtype == torch.bool:
@@ -129,7 +142,10 @@ class CausalSelfAttention(nn.Module):
             q,
             k,
             v,
-            attn_mask=_resolve_attn_mask(attn_mask, key_mask, key_mask_strength),
+            attn_mask=_match_mask_dtype(
+                _resolve_attn_mask(attn_mask, key_mask, key_mask_strength),
+                q.dtype,
+            ),
         )
         return self.output_projection(_merge_heads(out)), (k, v)
 
@@ -161,7 +177,10 @@ class BidirectionalSelfAttention(nn.Module):
             q,
             k,
             v,
-            attn_mask=_resolve_attn_mask(attn_mask, key_mask, key_mask_strength),
+            attn_mask=_match_mask_dtype(
+                _resolve_attn_mask(attn_mask, key_mask, key_mask_strength),
+                q.dtype,
+            ),
         )
         return self.output_projection(_merge_heads(out))
 
@@ -200,7 +219,10 @@ class CrossAttention(nn.Module):
             q,
             k,
             v,
-            attn_mask=_resolve_attn_mask(attn_mask, key_mask, key_mask_strength),
+            attn_mask=_match_mask_dtype(
+                _resolve_attn_mask(attn_mask, key_mask, key_mask_strength),
+                q.dtype,
+            ),
         )
         return self.output_projection(_merge_heads(out))
 
@@ -218,7 +240,10 @@ class CrossAttention(nn.Module):
             q,
             kv[0],
             kv[1],
-            attn_mask=_resolve_attn_mask(attn_mask, key_mask, key_mask_strength),
+            attn_mask=_match_mask_dtype(
+                _resolve_attn_mask(attn_mask, key_mask, key_mask_strength),
+                q.dtype,
+            ),
         )
         return self.output_projection(_merge_heads(out))
 

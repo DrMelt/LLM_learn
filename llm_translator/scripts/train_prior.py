@@ -307,10 +307,10 @@ def train_prior(args: argparse.Namespace) -> None:
             if step % args.log_interval == 0:
                 print(
                     f"epoch {epoch}\tstep {step}\t"
-                    f"loss {float(loss.detach()):.4f}\t"
-                    f"mse {float(mse.detach()):.4f}\t"
-                    f"stop {float(stop_loss.detach()):.4f}\t"
-                    f"stop_acc {float(stop_accuracy):.3f}"
+                    f"loss {float(loss.detach()):.2f}\t"
+                    f"mse {float(mse.detach()):.2f}\t"
+                    f"stop {float(stop_loss.detach()):.2f}\t"
+                    f"stop_acc {float(stop_accuracy):.2f}"
                 )
 
         val_loss, val_mse, val_stop_loss, val_acc = evaluate_prior(
@@ -323,9 +323,9 @@ def train_prior(args: argparse.Namespace) -> None:
             args.mask_strength,
         )
         print(
-            f"epoch {epoch} 完成\tval_loss {val_loss:.4f}\t"
-            f"val_mse {val_mse:.4f}\tval_stop {val_stop_loss:.4f}\t"
-            f"val_stop_acc {val_acc:.3f}\t"
+            f"epoch {epoch} 完成\tval_loss {val_loss:.2f}\t"
+            f"val_mse {val_mse:.2f}\tval_stop {val_stop_loss:.2f}\t"
+            f"val_stop_acc {val_acc:.2f}\t"
             f"{time.time() - start_time:.1f}s"
         )
         torch.save(prior, cache_dir / f"prior_{epoch}.pth")

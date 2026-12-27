@@ -1,3 +1,5 @@
+import math
+
 import torch
 
 from shared.data import get_autoencode_batch, sample_batch_lengths
@@ -30,15 +32,23 @@ class TranslatorTrainingMixin(LLM_ModelBase):
     prob_mask_strength_warmup_iters: int = 0
     # 批内变长采样的长度桶宽；0 表示每个样本独立采样（批内最大长度对齐）
     length_bucket_size: int = 32
-    # 是否在训练前向使用 BF16 autocast；参数、梯度与评估保持 FP32
-    use_bf16: bool = False
+    # 训练前向的混合精度：fp32 / bf16 / fp16；参数、梯度与评估保持 FP32
+    precision: str = "fp32"
 
     def _autocast_context(self, device: torch.device) -> torch.autocast:
-        """训练前向的 autocast 上下文：启用 BF16 时自动切换精度，关闭时保持 FP32。"""
+        """训练前向的 autocast 上下文：按 ``precision`` 切换精度。"""
+        if self.precision == "fp32":
+            return torch.autocast(device_type=device.type, enabled=False)
+        if self.precision == "bf16":
+            dtype = torch.bfloat16
+        elif self.precision == "fp16":
+            dtype = torch.float16
+        else:
+            raise ValueError(f"不支持的精度: {self.precision}")
         return torch.autocast(
             device_type=device.type,
-            dtype=torch.bfloat16,
-            enabled=self.use_bf16,
+            dtype=dtype,
+            enabled=True,
         )
 
     def _effective_length_price(self) -> float:
@@ -61,11 +71,14 @@ class TranslatorTrainingMixin(LLM_ModelBase):
         named_params: list[tuple[str, torch.nn.Parameter]],
         scale: float,
         totals: dict[str, torch.Tensor],
+        grad_scale: float = 1.0,
     ) -> None:
         """对可微分损失分项分别求梯度，展开成扁平向量并累加到 ``totals``。
 
         ``scale`` 与 ``loss / accum_steps`` 的反向权重一致，因此各分项梯度
-        之和等于累积后的总梯度。需要调用方保证反向图尚未释放。
+        之和等于累积后的总梯度。``grad_scale`` 用于 FP16 梯度缩放：先放大
+        损失求梯度避免下溢，累加前再除回 ``grad_scale`` 恢复未缩放梯度。
+        需要调用方保证反向图尚未释放。
         """
         params = [param for _, param in named_params]
         grad_params = [param for param in params if param.requires_grad]
@@ -73,7 +86,7 @@ class TranslatorTrainingMixin(LLM_ModelBase):
             grad_map: dict[int, torch.Tensor | None] = {}
             if term.requires_grad:
                 grads = torch.autograd.grad(
-                    term * scale,
+                    term.float() * (scale * grad_scale),
                     grad_params,
                     retain_graph=True,
                     allow_unused=True,
@@ -89,6 +102,8 @@ class TranslatorTrainingMixin(LLM_ModelBase):
                     for param in params
                 ]
             ).detach()
+            if grad_scale != 1.0:
+                flat = flat / grad_scale
             if name in totals:
                 totals[name] = totals[name] + flat
             else:
@@ -264,12 +279,21 @@ class TranslatorTrainingMixin(LLM_ModelBase):
         optimizer: torch.optim.Optimizer,
         scheduler: torch.optim.lr_scheduler.LRScheduler,
         accum_steps: int = 1,
+        grad_scaler: torch.amp.GradScaler | None = None,
     ) -> None:
         """随机采样自编码片段，累积 ``accum_steps`` 个 micro-batch 后更新参数。
 
-        ``grad_log_interval > 0`` 且本步（更新后的 ``iter_n``）是其倍数时，
-        额外按损失分项与模块组统计梯度贡献，写入 ``last_grad_metrics``。
+        启用 FP16 时传入 ``grad_scaler``：反向前缩放损失，裁剪梯度前先
+        ``unscale_``，由 scaler 在出现非有限梯度时跳过参数更新，并在未真正
+        更新时保持学习率调度器不变。``grad_log_interval > 0`` 且本步（更新后
+        的 ``iter_n``）是其倍数时，额外按损失分项与模块组统计梯度贡献，写入
+        ``last_grad_metrics``。
         """
+        scaler = (
+            grad_scaler
+            if grad_scaler is not None and grad_scaler.is_enabled()
+            else None
+        )
         optimizer.zero_grad(set_to_none=True)
         named_params = list(self.named_parameters())
         collect_grads = self.grad_log_interval > 0 and (
@@ -310,14 +334,24 @@ class TranslatorTrainingMixin(LLM_ModelBase):
                     )
                 metric_totals[name] = metric_totals[name] + metric
             if collect_grads:
-                # 必须在 backward 释放计算图前逐项求梯度
+                # 必须在 backward 释放计算图前逐项求梯度；FP16 下与主损失
+                # 使用相同缩放系数，避免小梯度在反传过程中下溢
+                grad_scale = scaler.get_scale() if scaler is not None else 1.0
                 self._flatten_term_grads(
                     self.last_loss_terms,
                     named_params,
                     scale=1.0 / accum_steps,
                     totals=term_grad_totals,
+                    grad_scale=grad_scale,
                 )
-            (loss / accum_steps).backward()
+            scaled_loss = loss / accum_steps
+            if scaler is not None:
+                scaler.scale(scaled_loss).backward()
+            else:
+                scaled_loss.backward()
+        if scaler is not None:
+            # 必须在梯度裁剪与梯度统计前恢复未缩放梯度
+            scaler.unscale_(optimizer)
         grad_metrics = (
             self._collect_grad_metrics(named_params, term_grad_totals)
             if collect_grads
@@ -328,6 +362,7 @@ class TranslatorTrainingMixin(LLM_ModelBase):
                 self.parameters(), max_norm=GRAD_CLIP_MAX_NORM
             )
         )
+        step_skipped = scaler is not None and not math.isfinite(pre_clip_norm)
         if collect_grads:
             grad_metrics["grad_norm_pre_clip"] = pre_clip_norm
             grad_metrics["grad_norm_post_clip"] = min(
@@ -340,8 +375,14 @@ class TranslatorTrainingMixin(LLM_ModelBase):
             self.last_grad_metrics = grad_metrics
             self.last_grad_step = self.iter_n + 1
         self.last_loss_terms = {}
-        optimizer.step()
-        scheduler.step()
+        # 出现非有限梯度时 scaler.step 会跳过参数更新；对应地跳过 scheduler
+        if scaler is not None:
+            scaler.step(optimizer)
+            scaler.update()
+        else:
+            optimizer.step()
+        if not step_skipped:
+            scheduler.step()
         assert metric_totals
         self.last_train_metrics = {
             name: (total / accum_steps).to(torch.float32)

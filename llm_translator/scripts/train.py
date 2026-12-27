@@ -17,7 +17,40 @@ from .. import LLMTranslatorModel
 
 def _bf16_supported(device: torch.device) -> bool:
     if device.type == "cuda":
-        return torch.cuda.is_bf16_supported()
+        # 排除仅靠软件模拟 BF16 的老架构，确保确实能获得硬件加速
+        return torch.cuda.is_bf16_supported(including_emulation=False)
+    if device.type == "cpu":
+        caps = torch.cpu.get_capabilities()
+        return bool(
+            caps.get("avx512_bf16")
+            or caps.get("amx_bf16")
+            or caps.get("bf16")
+            or caps.get("sve_bf16")
+            or caps.get("sve2_bf16")
+        )
+    return torch.amp.is_autocast_available(device.type)
+
+
+def _fp16_supported(device: torch.device) -> bool:
+    if device.type == "cuda":
+        if not torch.cuda.is_available() or not torch.amp.is_autocast_available(
+            device.type
+        ):
+            return False
+        # FP16 Tensor Core 需要 Volta（sm70）及以上架构
+        major, _minor = torch.cuda.get_device_capability(device)
+        return major >= 7
+    if device.type == "cpu":
+        caps = torch.cpu.get_capabilities()
+        return bool(
+            caps.get("avx512_fp16")
+            or caps.get("amx_fp16")
+            or caps.get("fp16_arith")
+        )
+    if device.type == "mps":
+        return torch.backends.mps.is_available() and torch.amp.is_autocast_available(
+            device.type
+        )
     return torch.amp.is_autocast_available(device.type)
 
 
@@ -92,10 +125,24 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--model-dir", type=Path, default=None, help="模型保存/加载目录"
     )
-    parser.add_argument(
+    precision_group = parser.add_mutually_exclusive_group()
+    precision_group.add_argument(
         "--bf16",
         action="store_true",
-        help="启用 BF16 混合精度（autocast）加速训练，参数、梯度与评估保持 FP32",
+        help="启用 BF16 混合精度（autocast）加速训练，参数、梯度与评估保持 FP32"
+        "（需要设备原生 BF16 支持）",
+    )
+    precision_group.add_argument(
+        "--fp16",
+        action="store_true",
+        help="启用 FP16 混合精度（autocast + GradScaler）加速训练，参数、梯度与评估"
+        "保持 FP32（需要设备原生 FP16 支持）",
+    )
+    parser.add_argument(
+        "--fp16-init-scale",
+        type=float,
+        default=1024.0,
+        help="FP16 GradScaler 初始损失缩放倍数，仅 --fp16 时生效（默认 1024）",
     )
     args = parser.parse_args()
 
@@ -156,6 +203,11 @@ def parse_args() -> argparse.Namespace:
         )
     if args.bf16 and not _bf16_supported(DEVICE):
         parser.error(f"--bf16 需要设备支持 BF16 autocast，当前设备: {DEVICE}")
+    if args.fp16 and not _fp16_supported(DEVICE):
+        parser.error(f"--fp16 需要设备支持 FP16 autocast，当前设备: {DEVICE}")
+    if args.fp16_init_scale <= 0:
+        parser.error("--fp16-init-scale 必须大于 0")
+    args.precision = "fp16" if args.fp16 else "bf16" if args.bf16 else "fp32"
 
     if args.model_dir is None:
         dir_name = "model_quick" if args.quick else "model"
@@ -208,9 +260,17 @@ def _print_launch_info(args: argparse.Namespace, train_env: model_env.TrainEnv) 
         device_rows.append(
             ("gpu", torch.cuda.get_device_name(train_env.device))
         )
+    precision_label = {
+        "fp32": "fp32",
+        "bf16": "bf16 (autocast)",
+        "fp16": (
+            "fp16 (autocast + GradScaler, "
+            f"init_scale={args.fp16_init_scale:g})"
+        ),
+    }[args.precision]
     device_rows.extend(
         [
-            ("precision", "bf16 (autocast)" if args.bf16 else "fp32"),
+            ("precision", precision_label),
             ("model_dir", str(args.model_dir)),
             ("log_dir", str(args.log_dir)),
         ]
@@ -367,9 +427,9 @@ def train() -> None:
             n_embd=64,
             latent_dim=128,
             head_nums=4,
-            n_layer_encode=2,
-            n_layer_decode=4,
-            max_latent_len=64,
+            n_layer_encode=4,
+            n_layer_decode=2,
+            max_latent_len=32,
             max_data_len=256,
             stop_threshold=0.5,
             length_price=args.length_price,
@@ -396,7 +456,7 @@ def train() -> None:
         args.prob_mask_strength_warmup_iters
     )
     train_env.model.length_bucket_size = args.length_bucket_size
-    train_env.model.use_bf16 = args.bf16
+    train_env.model.precision = args.precision
     train_env.model_summary(input_size=(1, args.max_data_len))
 
     train_env.setup_optimizers(
@@ -405,6 +465,8 @@ def train() -> None:
         cos_T_0=1024 * 16,
         cos_T_mult=2,
         cos_eta_min=1e-7,
+        precision=args.precision,
+        fp16_init_scale=args.fp16_init_scale,
     )
 
     train_env.load_data(

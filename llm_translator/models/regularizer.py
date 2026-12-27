@@ -20,29 +20,33 @@ def weighted_latent_stats(
     - ``norm``：加权平均向量范数
     - ``cov``：跨样本偏离的加权协方差矩阵（形状 ``(D, D)``）
     """
-    w = weights.detach().to(dtype=z.dtype, device=z.device).clamp_min(0.0)
-    dim = z.shape[-1]
-    pos_weight = w.sum(dim=0)
-    pos_weight_sq = w.square().sum(dim=0)
-    pos_weight_safe = pos_weight.clamp_min(_WEIGHT_EPS)
-    pos_mean = (w.unsqueeze(-1) * z).sum(dim=0) / pos_weight_safe.unsqueeze(-1)
-    centered = z - pos_mean.unsqueeze(0)
-    total_weight = pos_weight.sum()
-    # 按位置加权去均值后，无偏加权协方差的有效分母
-    bias = (pos_weight_sq / pos_weight_safe).sum()
-    denom = (total_weight - bias).clamp_min(_WEIGHT_EPS)
-    cov = (
-        (centered * w.unsqueeze(-1)).reshape(-1, dim).T
-        @ centered.reshape(-1, dim)
-        / denom
-    )
-    std = torch.sqrt(cov.diagonal().clamp_min(0.0) + _VAR_EPS)
-    corr = (cov / (std[:, None] * std[None, :])).clamp(-1.0, 1.0)
-    mean_sq = (pos_weight * pos_mean.pow(2).sum(dim=-1)).sum() / (
-        total_weight.clamp_min(_WEIGHT_EPS) * dim
-    )
-    norm = (w * z.norm(dim=-1)).sum() / total_weight.clamp_min(_WEIGHT_EPS)
-    return std, corr, mean_sq, norm, cov
+    # 统计量与协方差矩阵在 FP32 中计算，避免混合精度 autocast 下矩阵乘与
+    # 条件数较差的相关系数放大误差
+    z = z.float()
+    with torch.autocast(device_type=z.device.type, enabled=False):
+        w = weights.detach().to(dtype=z.dtype, device=z.device).clamp_min(0.0)
+        dim = z.shape[-1]
+        pos_weight = w.sum(dim=0)
+        pos_weight_sq = w.square().sum(dim=0)
+        pos_weight_safe = pos_weight.clamp_min(_WEIGHT_EPS)
+        pos_mean = (w.unsqueeze(-1) * z).sum(dim=0) / pos_weight_safe.unsqueeze(-1)
+        centered = z - pos_mean.unsqueeze(0)
+        total_weight = pos_weight.sum()
+        # 按位置加权去均值后，无偏加权协方差的有效分母
+        bias = (pos_weight_sq / pos_weight_safe).sum()
+        denom = (total_weight - bias).clamp_min(_WEIGHT_EPS)
+        cov = (
+            (centered * w.unsqueeze(-1)).reshape(-1, dim).T
+            @ centered.reshape(-1, dim)
+            / denom
+        )
+        std = torch.sqrt(cov.diagonal().clamp_min(0.0) + _VAR_EPS)
+        corr = (cov / (std[:, None] * std[None, :])).clamp(-1.0, 1.0)
+        mean_sq = (pos_weight * pos_mean.pow(2).sum(dim=-1)).sum() / (
+            total_weight.clamp_min(_WEIGHT_EPS) * dim
+        )
+        norm = (w * z.norm(dim=-1)).sum() / total_weight.clamp_min(_WEIGHT_EPS)
+        return std, corr, mean_sq, norm, cov
 
 
 class EfficientVectorRegularizer(nn.Module):

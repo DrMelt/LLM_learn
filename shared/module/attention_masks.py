@@ -54,7 +54,9 @@ def hazard_prefix(
     并同时返回 ``log_prefix`` 供注意力加性偏置直接使用。返回
     ``(soft_prefix, log_prefix, soft_len, stop_prob)``，其中
     ``soft_prefix = exp(log_prefix)``、``soft_len = soft_prefix.sum(dim=1)``。
+    概率与对数前缀统一在 FP32 中计算，避免混合精度 autocast 下的累积误差。
     """
+    stop_logits = stop_logits.float()
     stop_prob = torch.cat(
         [
             torch.zeros_like(stop_logits[:, :1]),
@@ -74,5 +76,6 @@ def survival_prefix(stop_prob: torch.Tensor) -> torch.Tensor:
     """由对齐后的 stop-after 停止概率计算前缀存活概率 ``soft_prefix``。
 
     ``stop_prob[:, 0]`` 应为 0（位置 0 必保留），``soft_prefix = cumprod(1 - stop_prob)``。
+    在 FP32 中累积，避免混合精度 autocast 下的误差放大。
     """
-    return torch.cumprod(1.0 - stop_prob, dim=1)
+    return torch.cumprod(1.0 - stop_prob.float(), dim=1)

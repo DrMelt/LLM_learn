@@ -54,8 +54,8 @@
       tensor(<x>, 0.85, 2.05, 0.98, [$x$], shape: [$(B, T)$], kind: "data", size: 6.3pt, shape-size: 5.2pt, h: 0.95),
       op(<embed>, 2.65, 2.05, 2.10, 1.20, [human_embedding †], sub: [$V -> d$], kind: "tok", title-size: 5.7pt, sub-size: 5.1pt),
       plus(<add>, 4.12, 2.05, d: 0.44),
-      ..stack-block(<enc>, 5.70, 2.05, 2.36, 1.64, [Bidirectional #linebreak() AttentionBlock], kind: "enc", count: 2, mask: "key", badge: [encoder $times 2$], title-size: 5.9pt, badge-size: 5.1pt, stack-offset: 0.05),
-      ..stack-block(<ext>, 9.50, 2.05, 2.38, 1.74, [DecoderBlock], kind: "dec", count: 4, mask: "causal", cross-mask: "key", badge: [latent decoder $times 4$], title-size: 6.0pt, badge-size: 5.1pt, stack-offset: 0.05),
+      ..stack-block(<enc>, 5.70, 2.05, 2.36, 1.64, [Bidirectional #linebreak() AttentionBlock], kind: "enc", count: 4, mask: "key", badge: [encoder $times 4$], title-size: 5.9pt, badge-size: 5.1pt, stack-offset: 0.05),
+      ..stack-block(<ext>, 9.50, 2.05, 2.38, 1.74, [DecoderBlock], kind: "dec", count: 2, mask: "causal", cross-mask: "key", badge: [latent decoder $times 2$], title-size: 6.0pt, badge-size: 5.1pt, stack-offset: 0.05),
       op(<lnorm>, 13.10, 2.05, 1.62, 1.15, [latent_norm], sub: [LayerNorm], kind: "lat", title-size: 5.7pt, sub-size: 5.1pt),
       tensor(<z>, 15.55, 2.05, 1.68, [$z$], shape: [$(B, L, d_z)$], kind: "lat", size: 6.6pt, shape-size: 5.2pt, h: 1.02),
 
@@ -97,8 +97,8 @@
       edge(<jhaz>, p(14.30, 6.55), <sprob.north>, "->"),
 
       // ======================= 左下：KV Proj 与人类解码器 =======================
-      op(<kvproj>, 3.70, 9.85, 2.00, 0.86, [KV Proj（每块）], sub: [$d_z -> 2d times 4$], kind: "dec", title-size: 5.5pt, sub-size: 5.0pt),
-      ..stack-block(<dec>, 3.95, 11.72, 2.30, 1.90, [DecoderBlock], kind: "dec", count: 4, mask: "causal-key", cross-mask: "soft-prefix", badge: [decoder $times 4$], title-size: 6.0pt, badge-size: 5.1pt, stack-offset: 0.05),
+      op(<kvproj>, 3.70, 9.85, 2.00, 0.86, [KV Proj（每块）], sub: [$d_z -> 2d times 2$], kind: "dec", title-size: 5.5pt, sub-size: 5.0pt),
+      ..stack-block(<dec>, 3.95, 11.72, 2.30, 1.90, [DecoderBlock], kind: "dec", count: 2, mask: "causal-key", cross-mask: "soft-prefix", badge: [decoder $times 2$], title-size: 6.0pt, badge-size: 5.1pt, stack-offset: 0.05),
       op(<unembed>, 7.25, 11.72, 1.90, 1.25, [human_unembed †], sub: [$d -> V$], kind: "tok", title-size: 5.6pt, sub-size: 5.1pt),
       tensor(<logits>, 9.66, 11.72, 1.25, [logits], shape: [$(B, T+1, V)$], kind: "data", size: 5.9pt, shape-size: 5.0pt, h: 1.20),
       op(<queries>, 1.42, 11.72, 2.10, 1.65, [queries], sub: [start_embedding $+ P_0$ #linebreak() embed(prefix) $+ P_(1..T)$], shape: [$(B, T+1, d)$], kind: "tok", title-size: 5.8pt, sub-size: 5.0pt, shape-size: 5.0pt),
@@ -167,6 +167,6 @@
       edge(p(8.60, 16.35), p(8.60, 16.75), "->"),
     ))
   }, caption: [
-    `llm_translator` 训练前向的完整结构。源序列经 $2$ 层双向块编码后，由 $4$ 层解码块提取潜向量 $z$；`stop_head` 与 `hazard_prefix` 给出 `soft_prefix`、`stop_prob` 和 `soft_len`。$z$ 同时作为人类解码器（$4$ 层）的交叉注意力记忆，解码器输出 `logits` 并计算四项损失。右侧虚线框为辅助分支 `EfficientPrior`；紫色虚线表示 detach 路径，† 表示共享权重。$d = 64$，$d_z = 128$，$4$ 头。
+    `llm_translator` 训练前向的完整结构。源序列经 $4$ 层双向块编码后，由 $2$ 层解码块提取潜向量 $z$；`stop_head` 与 `hazard_prefix` 给出 `soft_prefix`、`stop_prob` 和 `soft_len`。$z$ 同时作为人类解码器（$2$ 层）的交叉注意力记忆，解码器输出 `logits` 并计算四项损失。右侧虚线框为辅助分支 `EfficientPrior`；紫色虚线表示 detach 路径，† 表示共享权重。$d = 64$，$d_z = 128$，$4$ 头。
   ], supplement: [图])
 ]
