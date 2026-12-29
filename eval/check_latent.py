@@ -4,7 +4,10 @@ from pathlib import Path
 import torch
 
 from llm_translator import LLMTranslatorModel
-from llm_translator.models.regularizer import weighted_latent_stats
+from llm_translator.models.regularizer import (
+    position_latent_stats,
+    weighted_latent_stats,
+)
 from shared.data import get_autoencode_batch, load_data_tensors
 from shared.device import DEVICE
 from shared.paths import DATA_BUFFER, PROJECT_ROOT
@@ -79,11 +82,15 @@ def main() -> None:
     )
 
     with torch.no_grad():
-        mu, logvar, stop_prob, valid_hard = model.encode_efficient(
-            x, has_padding=has_padding
+        posterior_mean, posterior_logvar, stop_prob, valid_hard = (
+            model.encode_efficient(x, has_padding=has_padding)
         )
         soft_prefix = torch.cumprod(1.0 - stop_prob, dim=1)
-        std, corr, mean_sq, norm, cov = weighted_latent_stats(mu, soft_prefix)
+        std, corr, mean_sq, norm, cov = weighted_latent_stats(
+            posterior_mean, soft_prefix
+        )
+        pos_std, pos_norm = position_latent_stats(posterior_mean)
+        pos_logvar = posterior_logvar.mean(dim=(0, 2))
         eigenvalues = torch.linalg.eigvalsh(cov).clamp_min(0)
         effective_dim = (eigenvalues.sum() ** 2) / (eigenvalues**2).sum().clamp_min(
             1e-12
@@ -98,10 +105,10 @@ def main() -> None:
         soft_ratio = soft_prefix.mean(dim=0)
         weights = soft_prefix.detach().clamp_min(0.0)
         weight_sum = weights.sum().clamp_min(1e-6)
-        posterior_std = torch.exp(0.5 * logvar)
+        posterior_std = torch.exp(0.5 * posterior_logvar)
         posterior_logvar_mean = float(
-            (logvar * weights.unsqueeze(-1)).sum()
-            / (weight_sum * logvar.shape[-1])
+            (posterior_logvar * weights.unsqueeze(-1)).sum()
+            / (weight_sum * posterior_logvar.shape[-1])
         )
         posterior_std_mean = float(
             (posterior_std * weights.unsqueeze(-1)).sum()
@@ -117,7 +124,7 @@ def main() -> None:
         f"潜向量维度: {model.latent_dim}, 最大高效长度: {model.max_latent_len}"
     )
     print(
-        f"后验 logvar 均值: {posterior_logvar_mean:.4f}, "
+        f"后验对数方差均值: {posterior_logvar_mean:.4f}, "
         f"后验标准差均值: {posterior_std_mean:.4f}"
     )
     print(
@@ -126,7 +133,23 @@ def main() -> None:
         f"soft_len 期望 {float(weighted_len):.2f}"
     )
     print(f"停止概率均值: {float(stop_prob.mean()):.4f}")
+    print(
+        f"停止概率跨样本标准差 均值: "
+        f"{float(stop_prob[:, 1:].std(dim=0, unbiased=False).mean()):.4f}"
+    )
     print(f"按位置中心化标准差 均值: {float(std.mean()):.4f}")
+    print(
+        f"未加权逐位置标准差 均值 {float(pos_std.mean()):.4f} "
+        f"最小 {float(pos_std.min()):.4f}"
+    )
+    print(
+        f"逐位置平均范数 均值 {float(pos_norm.mean()):.4f} "
+        f"最小 {float(pos_norm.min()):.4f}"
+    )
+    print(
+        f"未加权逐位置对数方差均值 {float(pos_logvar.mean()):.4f} "
+        f"最小 {float(pos_logvar.min()):.4f}"
+    )
     print(f"位置均值幅度 mean_sq: {float(mean_sq):.4f}")
     print(f"范数均值: {float(norm):.4f}")
     print(f"相关系数非对角平方均值: {float(off_diagonal):.4f}")

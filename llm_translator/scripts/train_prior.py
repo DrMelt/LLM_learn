@@ -116,10 +116,10 @@ def build_cache(
     block_size = codec.max_data_len - 1
     num_entries = len(data)
     # 预分配输出，避免 list 收集后再 cat 造成的峰值内存翻倍
-    mu_tensor = torch.empty(
+    posterior_mean_tensor = torch.empty(
         (num_entries, codec.max_latent_len, codec.latent_dim), dtype=torch.float16
     )
-    logvar_tensor = torch.empty(
+    posterior_logvar_tensor = torch.empty(
         (num_entries, codec.max_latent_len, codec.latent_dim), dtype=torch.float16
     )
     stop_tensor = torch.empty((num_entries, codec.max_latent_len), dtype=torch.float16)
@@ -128,10 +128,16 @@ def build_cache(
         for start in range(0, num_entries, batch_size):
             entries = data[start : start + batch_size]
             x = make_source_batch(entries, block_size, pad_id).to(DEVICE)
-            mu, logvar, stop_prob, _ = codec.encode_efficient(x)
+            posterior_mean, posterior_logvar, stop_prob, _ = (
+                codec.encode_efficient(x)
+            )
             end = start + len(entries)
-            mu_tensor[start:end] = mu.detach().to("cpu", torch.float16)
-            logvar_tensor[start:end] = logvar.detach().to("cpu", torch.float16)
+            posterior_mean_tensor[start:end] = posterior_mean.detach().to(
+                "cpu", torch.float16
+            )
+            posterior_logvar_tensor[start:end] = posterior_logvar.detach().to(
+                "cpu", torch.float16
+            )
             stop_tensor[start:end] = stop_prob.detach().to("cpu", torch.float16)
             if start % (batch_size * 20) == 0:
                 print(f"缓存进度 {end} / {num_entries}")
@@ -145,16 +151,17 @@ def build_cache(
     }
     torch.save(
         {
-            "mu": mu_tensor,
-            "logvar": logvar_tensor,
+            "posterior_mean": posterior_mean_tensor,
+            "posterior_logvar": posterior_logvar_tensor,
             "stop_prob": stop_tensor,
             "config": config,
         },
         cache_path,
     )
     print(
-        f"缓存完成 {cache_path} mu={tuple(mu_tensor.shape)} "
-        f"logvar={tuple(logvar_tensor.shape)} "
+        f"缓存完成 {cache_path} "
+        f"posterior_mean={tuple(posterior_mean_tensor.shape)} "
+        f"posterior_logvar={tuple(posterior_logvar_tensor.shape)} "
         f"stop_prob={tuple(stop_tensor.shape)}"
     )
 
@@ -162,8 +169,8 @@ def build_cache(
 def load_cache(path: Path) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, dict]:
     payload = load_torch_mmap(resolve(path))
     return (
-        payload["mu"],
-        payload["logvar"],
+        payload["posterior_mean"],
+        payload["posterior_logvar"],
         payload["stop_prob"],
         payload["config"],
     )
@@ -193,13 +200,15 @@ def ensure_cache(
     cache_path = cache_dir / f"prior_{split}.pt"
     if not rebuild and cache_path.exists():
         try:
-            mu, logvar, stop_prob, config = load_cache(cache_path)
+            posterior_mean, posterior_logvar, stop_prob, config = load_cache(
+                cache_path
+            )
         except (KeyError, RuntimeError, ValueError):
             print(f"缓存格式过旧，重建 {cache_path}")
         else:
             if cache_matches(codec, config, codec_id):
                 print(f"使用缓存 {cache_path}")
-                return mu, logvar, stop_prob
+                return posterior_mean, posterior_logvar, stop_prob
             print(f"缓存配置不一致，重建 {cache_path}")
 
     data_path = data_dir / f"{split}_data.pt"
@@ -207,14 +216,14 @@ def ensure_cache(
     if max_entries > 0:
         data = data[:max_entries]
     build_cache(codec, data, cache_path, batch_size, codec.pad_id, codec_id)
-    mu, logvar, stop_prob, _ = load_cache(cache_path)
-    return mu, logvar, stop_prob
+    posterior_mean, posterior_logvar, stop_prob, _ = load_cache(cache_path)
+    return posterior_mean, posterior_logvar, stop_prob
 
 
 def prior_loss(
     prior: EfficientPrior,
-    mu: torch.Tensor,
-    logvar: torch.Tensor,
+    posterior_mean: torch.Tensor,
+    posterior_logvar: torch.Tensor,
     stop_prob: torch.Tensor,
     kl_weight: float,
     *,
@@ -223,18 +232,31 @@ def prior_loss(
     """训练/评估先验：后验 q(z|x) 与先验 p(z|z_<t) 的加权 KL。
 
     ``sample=True`` 时从后验重参数化采样前缀 z（与联合训练一致），
-    否则使用确定性均值 mu（与联合训练评估一致）。
+    否则使用确定性均值 posterior_mean（与联合训练评估一致）。
     """
-    z = mu + torch.exp(0.5 * logvar) * torch.randn_like(mu) if sample else mu
+    z = (
+        posterior_mean
+        + torch.exp(0.5 * posterior_logvar) * torch.randn_like(posterior_mean)
+        if sample
+        else posterior_mean
+    )
     soft_prefix = survival_prefix(stop_prob.detach().clamp(0.0, 1.0))
-    return prior_losses(prior, z, mu, logvar, soft_prefix, kl_weight)
+    loss, kl, mse, _ = prior_losses(
+        prior,
+        z,
+        posterior_mean,
+        posterior_logvar,
+        soft_prefix,
+        kl_weight,
+    )
+    return loss, kl, mse
 
 
 @torch.no_grad()
 def evaluate_prior(
     prior: EfficientPrior,
-    mu: torch.Tensor,
-    logvar: torch.Tensor,
+    posterior_mean: torch.Tensor,
+    posterior_logvar: torch.Tensor,
     stop_prob: torch.Tensor,
     batch_size: int,
     kl_weight: float,
@@ -242,19 +264,23 @@ def evaluate_prior(
     prior.eval()
     totals = [0.0, 0.0, 0.0]
     count = 0
-    for start in range(0, mu.shape[0], batch_size):
-        mub = mu[start : start + batch_size].to(DEVICE, torch.float32)
-        logvarb = logvar[start : start + batch_size].to(DEVICE, torch.float32)
-        sb = stop_prob[start : start + batch_size].to(DEVICE, torch.float32)
+    for start in range(0, posterior_mean.shape[0], batch_size):
+        mean_batch = posterior_mean[start : start + batch_size].to(
+            DEVICE, torch.float32
+        )
+        logvar_batch = posterior_logvar[start : start + batch_size].to(
+            DEVICE, torch.float32
+        )
+        stop_batch = stop_prob[start : start + batch_size].to(DEVICE, torch.float32)
         loss, kl, mse = prior_loss(
             prior,
-            mub,
-            logvarb,
-            sb,
+            mean_batch,
+            logvar_batch,
+            stop_batch,
             kl_weight,
             sample=False,
         )
-        batch_count = mub.shape[0]
+        batch_count = mean_batch.shape[0]
         totals[0] += float(loss) * batch_count
         totals[1] += float(kl) * batch_count
         totals[2] += float(mse) * batch_count
@@ -276,7 +302,7 @@ def train_prior(args: argparse.Namespace) -> None:
     codec = load_codec(args.codec)
     codec_id = f"{codec_path}|{codec_path.stat().st_mtime_ns}"
 
-    train_mu, train_logvar, train_stop = ensure_cache(
+    train_mean, train_logvar, train_stop = ensure_cache(
         codec=codec,
         data_dir=resolve(args.data_dir),
         cache_dir=cache_dir,
@@ -286,7 +312,7 @@ def train_prior(args: argparse.Namespace) -> None:
         rebuild=args.rebuild_cache,
         codec_id=codec_id,
     )
-    val_mu, val_logvar, val_stop = ensure_cache(
+    val_mean, val_logvar, val_stop = ensure_cache(
         codec=codec,
         data_dir=resolve(args.data_dir),
         cache_dir=cache_dir,
@@ -317,7 +343,9 @@ def train_prior(args: argparse.Namespace) -> None:
         lr=args.lr,
         weight_decay=args.weight_decay,
     )
-    steps_per_epoch = (train_mu.shape[0] + args.batch_size - 1) // args.batch_size
+    steps_per_epoch = (
+        train_mean.shape[0] + args.batch_size - 1
+    ) // args.batch_size
     scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
         optimizer,
         T_max=max(args.epochs * steps_per_epoch, 1),
@@ -326,20 +354,20 @@ def train_prior(args: argparse.Namespace) -> None:
 
     for epoch in range(args.epochs):
         prior.train()
-        permutation = torch.randperm(train_mu.shape[0])
+        permutation = torch.randperm(train_mean.shape[0])
         start_time = time.time()
         for step, start in enumerate(
-            range(0, train_mu.shape[0], args.batch_size)
+            range(0, train_mean.shape[0], args.batch_size)
         ):
             indices = permutation[start : start + args.batch_size]
-            mub = train_mu[indices].to(DEVICE, torch.float32)
-            logvarb = train_logvar[indices].to(DEVICE, torch.float32)
-            sb = train_stop[indices].to(DEVICE, torch.float32)
+            mean_batch = train_mean[indices].to(DEVICE, torch.float32)
+            logvar_batch = train_logvar[indices].to(DEVICE, torch.float32)
+            stop_batch = train_stop[indices].to(DEVICE, torch.float32)
             loss, kl, mse = prior_loss(
                 prior,
-                mub,
-                logvarb,
-                sb,
+                mean_batch,
+                logvar_batch,
+                stop_batch,
                 args.kl_weight,
                 sample=True,
             )
@@ -359,7 +387,7 @@ def train_prior(args: argparse.Namespace) -> None:
 
         val_loss, val_kl, val_mse = evaluate_prior(
             prior,
-            val_mu,
+            val_mean,
             val_logvar,
             val_stop,
             args.batch_size,

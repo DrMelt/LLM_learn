@@ -308,11 +308,29 @@ class BidirectionalSelfAttention(nn.Module):
         return self.output_projection(_merge_heads(out))
 
 
+def _apply_value_gate(
+    values: torch.Tensor, value_gate: torch.Tensor | None
+) -> torch.Tensor:
+    """用逐键概率门控缩放 value，不改变注意力打分分布。"""
+    if value_gate is None:
+        return values
+    gate = value_gate.to(device=values.device, dtype=values.dtype)
+    if gate.dim() == 2:
+        gate = gate[:, None, :, None]
+    elif gate.dim() == 4:
+        gate = gate.transpose(-1, -2)
+    else:
+        raise ValueError("value_gate 形状应为 (B, T) 或 (B, 1, 1, T)")
+    return values * gate
+
+
 class CrossAttention(nn.Module):
     """以序列 b 为 query、序列 a 为 key 与 value 的多头注意力。
 
     ``num_q_heads`` 为 query 头数，``num_kv_heads`` 为 key/value 头数；
     q 头数须能被 kv 头数整除以支持 GQA，二者相等时退化为标准 MHA。
+    ``value_gate`` 为可选的逐键乘法门控（形状 ``(B, T)``），在 softmax
+    之后缩放 value 通道，与 QK 打分解耦。
     """
 
     def __init__(
@@ -352,6 +370,7 @@ class CrossAttention(nn.Module):
         attn_mask: torch.Tensor | None = None,
         key_mask: torch.Tensor | None = None,
         key_mask_strength: float = 1.0,
+        value_gate: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """``attn_mask`` 为 SDPA 原生掩码，``key_mask`` 为对序列 a 的逐键掩码。"""
         q = _split_heads(
@@ -360,6 +379,7 @@ class CrossAttention(nn.Module):
             self.head_dim,
         )
         k, v = self.project_key_value(a)
+        v = _apply_value_gate(v, value_gate)
         out = _sdpa(
             q,
             k,
@@ -379,6 +399,7 @@ class CrossAttention(nn.Module):
         attn_mask: torch.Tensor | None = None,
         key_mask: torch.Tensor | None = None,
         key_mask_strength: float = 1.0,
+        value_gate: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """``attn_mask`` 为 SDPA 原生掩码，``key_mask`` 为对缓存 key 的逐键掩码。"""
         q = _split_heads(
@@ -389,7 +410,7 @@ class CrossAttention(nn.Module):
         out = _sdpa(
             q,
             kv[0],
-            kv[1],
+            _apply_value_gate(kv[1], value_gate),
             _match_mask_dtype(
                 _resolve_attn_mask(attn_mask, key_mask, key_mask_strength),
                 q.dtype,

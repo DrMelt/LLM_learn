@@ -49,6 +49,22 @@ def weighted_latent_stats(
         return std, corr, mean_sq, norm, cov
 
 
+def position_latent_stats(
+    z: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """按位置计算跨样本标准差与平均范数，且不做 soft_prefix 加权。
+
+    返回 ``(std, norm)``：``std`` 为逐位置逐维标准差（形状 ``(L,)``），
+    ``norm`` 为逐位置平均向量范数（形状 ``(L,)``）。用于诊断加权指标是否被
+    常量位置掩盖。
+    """
+    z = z.float()
+    with torch.autocast(device_type=z.device.type, enabled=False):
+        std = torch.sqrt(z.var(dim=0, unbiased=False).mean(dim=-1) + _VAR_EPS)
+        norm = z.norm(dim=-1).mean(dim=0)
+    return std.detach(), norm.detach()
+
+
 class EfficientVectorRegularizer(nn.Module):
     """对高效向量做软加权、按位置中心化的方差下限、解耦与尺度约束。
 

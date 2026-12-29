@@ -2,7 +2,10 @@ import torch
 from torch.nn import functional as F
 
 from ..models.prior import EfficientPrior
-from ..models.regularizer import EfficientVectorRegularizer
+from ..models.regularizer import (
+    EfficientVectorRegularizer,
+    position_latent_stats,
+)
 
 
 def _pearson_corr(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
@@ -82,43 +85,51 @@ def masked_token_ce(
 def prior_losses(
     prior: EfficientPrior,
     z: torch.Tensor,
-    mu: torch.Tensor,
-    logvar: torch.Tensor,
+    posterior_mean: torch.Tensor,
+    posterior_logvar: torch.Tensor,
     soft_prefix: torch.Tensor,
     kl_weight: float,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """计算后验高斯与自回归先验高斯之间的概率加权 KL 损失。
 
     先验以采样得到的 ``z`` 为前缀输入，输出下一位置的高斯分布
-    ``p(z_t | z_<t) = N(mu_phi, exp(logvar_phi))``；后验为
-    ``q(z_t | x) = N(mu, exp(logvar))``。``soft_prefix`` 作为逐位置权重对
-    逐位置、逐维平均的 KL 加权，权重 detach 不向停止头回传梯度；
-    ``z``、``mu`` 与 ``logvar`` 保留梯度，使 KL 损失同时更新编码器后验与先验。
-    返回 ``(total, prior_kl, prior_mse)``：``prior_kl`` 为逐维平均的加权 KL，
-    ``prior_mse`` 为先验均值与后验均值之间的加权 MSE（仅用于诊断）。
+    ``p(z_t | z_<t) = N(prior_mean, exp(prior_logvar))``；后验为
+    ``q(z_t | x) = N(posterior_mean, exp(posterior_logvar))``。``soft_prefix``
+    作为逐位置权重对逐位置、逐维平均的 KL 加权，权重 detach 不向停止头回传
+    梯度；``z``、``posterior_mean`` 与 ``posterior_logvar`` 保留梯度，使 KL
+    损失同时更新编码器后验与先验。
+    返回 ``(total, prior_kl, prior_mse, prior_kl_unweighted)``：``prior_kl``
+    为逐维平均的加权 KL，``prior_mse`` 为先验均值与后验均值之间的加权 MSE
+    （仅用于诊断），``prior_kl_unweighted`` 为不加权逐位置 KL 均值（仅用于诊断）。
     """
     weights = soft_prefix.detach().to(torch.float32).clamp_min(0.0)
-    prior_mu, prior_logvar = prior(z)
+    prior_mean, prior_logvar = prior(z)
     # KL 在 FP32 中计算，避免混合精度 autocast 下指数与除法的数值误差
-    with torch.autocast(device_type=mu.device.type, enabled=False):
-        mu_f = mu.float()
-        logvar_f = logvar.float()
-        p_mu = prior_mu.float()
-        p_logvar = prior_logvar.float()
+    with torch.autocast(device_type=posterior_mean.device.type, enabled=False):
+        posterior_mean_f = posterior_mean.float()
+        posterior_logvar_f = posterior_logvar.float()
+        prior_mean_f = prior_mean.float()
+        prior_logvar_f = prior_logvar.float()
         kl_element = 0.5 * (
-            p_logvar
-            - logvar_f
-            + (torch.exp(logvar_f) + (mu_f - p_mu).pow(2)) * torch.exp(-p_logvar)
+            prior_logvar_f
+            - posterior_logvar_f
+            + (
+                torch.exp(posterior_logvar_f)
+                + (posterior_mean_f - prior_mean_f).pow(2)
+            )
+            * torch.exp(-prior_logvar_f)
             - 1.0
         )
         kl_per_position = kl_element.mean(dim=-1)
         weight_sum = weights.sum().clamp_min(1e-6)
         prior_kl = (kl_per_position * weights).sum() / weight_sum
         prior_mse = (
-            ((p_mu - mu_f).pow(2).mean(dim=-1) * weights).sum() / weight_sum
+            ((prior_mean_f - posterior_mean_f).pow(2).mean(dim=-1) * weights).sum()
+            / weight_sum
         ).detach()
+        prior_kl_unweighted = kl_per_position.detach().mean()
     total = kl_weight * prior_kl
-    return total, prior_kl, prior_mse
+    return total, prior_kl, prior_mse, prior_kl_unweighted
 
 
 def compute_losses(
@@ -130,8 +141,8 @@ def compute_losses(
     valid_hard: torch.Tensor,
     soft_len: torch.Tensor,
     z: torch.Tensor,
-    mu: torch.Tensor,
-    logvar: torch.Tensor,
+    posterior_mean: torch.Tensor,
+    posterior_logvar: torch.Tensor,
     regularizer: EfficientVectorRegularizer,
     prior: EfficientPrior,
     pad_id: int,
@@ -148,12 +159,18 @@ def compute_losses(
     指标命名约定：
     - 带 ``_loss`` 后缀的是加权后参与 ``total_loss`` 的贡献项；
     - 不带后缀的原始统计量（``content_ce``、``eos_ce``、``var``、``cov``、
-      ``mean_sq``、``norm``、``prior_kl``、``prior_mse``、``latent_std``、
-      ``latent_logvar``、``len_corr``）未乘权重，仅用于诊断。
+      ``mean_sq``、``norm``、``pos_std``、``pos_std_min``、``pos_norm_min``、
+      ``prior_kl``、``prior_mse``、``pos_kl``、``latent_std``、
+      ``latent_logvar``、``pos_logvar``、``pos_logvar_min``、``len_corr``、
+      ``stop_prob_std``）未乘权重，仅用于诊断。其中 ``pos_*`` 是不经
+      ``soft_prefix`` 加权的逐位置统计，避免常量位置主导加权指标、掩盖尾部
+      真实状态；``stop_prob_std`` 是逐位置跨样本标准差均值，用于判断停止头是否
+      退化成与输入无关的常量。
 
     ``mask_strength`` 仅记录当前训练步的概率掩码强度（用于人类解码器交叉注意
-    力与日志诊断），不参与先验损失计算。正则化与先验 KL 均作用于确定性后验
-    均值 ``mu``；解码器重建使用重参数化采样得到的 ``z``。
+    力的乘法值门控与日志诊断），不参与先验损失计算。正则化与先验 KL 均作用
+    于确定性后验均值 ``posterior_mean``；解码器重建使用重参数化采样得到的
+    ``z``。
 
     ``input_len`` 为每条样本的输入有效 token 数；``len_corr`` 给出它与逐样本
     期望高效向量长度 ``soft_len`` 的 Pearson 相关系数，用于观察长输入是否
@@ -190,16 +207,18 @@ def compute_losses(
     # 期望长度对每个位置的停止概率可微，直接作为长度成本
     length_loss = length_price * expected_len / max_latent_len
 
-    reg_loss, variance, covariance, mean_sq, norm = regularizer(mu, soft_prefix)
+    reg_loss, variance, covariance, mean_sq, norm = regularizer(
+        posterior_mean, soft_prefix
+    )
     reg_var_loss = regularizer.variance_weight * variance
     reg_cov_loss = regularizer.covariance_weight * covariance
     reg_mean_loss = regularizer.mean_weight * mean_sq
     reg_norm_loss = regularizer.norm_weight * norm
-    prior_loss, prior_kl, prior_mse = prior_losses(
+    prior_loss, prior_kl, prior_mse, prior_kl_unweighted = prior_losses(
         prior,
         z,
-        mu,
-        logvar,
+        posterior_mean,
+        posterior_logvar,
         soft_prefix,
         prior_kl_weight,
     )
@@ -208,13 +227,30 @@ def compute_losses(
         weights = soft_prefix.detach().to(torch.float32).clamp_min(0.0)
         weight_sum = weights.sum().clamp_min(1e-6)
         latent_logvar_mean = (
-            (logvar.detach().to(torch.float32) * weights.unsqueeze(-1)).sum()
-            / (weight_sum * logvar.shape[-1])
+            (
+                posterior_logvar.detach().to(torch.float32)
+                * weights.unsqueeze(-1)
+            ).sum()
+            / (weight_sum * posterior_logvar.shape[-1])
         )
         latent_std_mean = (
-            (torch.exp(0.5 * logvar.detach().to(torch.float32)) * weights.unsqueeze(-1)).sum()
-            / (weight_sum * logvar.shape[-1])
+            (
+                torch.exp(0.5 * posterior_logvar.detach().to(torch.float32))
+                * weights.unsqueeze(-1)
+            ).sum()
+            / (weight_sum * posterior_logvar.shape[-1])
         )
+        pos_std, pos_norm = position_latent_stats(posterior_mean)
+        pos_logvar = posterior_logvar.detach().to(torch.float32).mean(dim=(0, 2))
+        if stop_prob.shape[1] > 1:
+            stop_prob_std = (
+                stop_prob.detach()
+                .to(torch.float32)[:, 1:]
+                .std(dim=0, unbiased=False)
+                .mean()
+            )
+        else:
+            stop_prob_std = stop_prob.new_zeros(())
 
     total_loss = token_loss + length_loss + reg_loss + prior_loss
     reward_mean = -(
@@ -239,16 +275,23 @@ def compute_losses(
         "cov": covariance.detach(),
         "mean_sq": mean_sq.detach(),
         "norm": norm.detach(),
+        "pos_std": pos_std.mean(),
+        "pos_std_min": pos_std.min(),
+        "pos_norm_min": pos_norm.min(),
         "prior_loss": prior_loss.detach(),
         "prior_kl": prior_kl.detach(),
         "prior_kl_loss": prior_kl_loss.detach(),
         "prior_mse": prior_mse.detach(),
+        "pos_kl": prior_kl_unweighted,
         "latent_std": latent_std_mean,
         "latent_logvar": latent_logvar_mean,
+        "pos_logvar": pos_logvar.mean(),
+        "pos_logvar_min": pos_logvar.min(),
         "valid_len": valid_len.mean().detach(),
         "expected_len": expected_len.detach(),
         "len_corr": len_corr.detach(),
         "stop_prob": stop_prob.detach().mean(),
+        "stop_prob_std": stop_prob_std,
         "mask_strength": float(mask_strength),
         "total_loss": total_loss.detach(),
     }

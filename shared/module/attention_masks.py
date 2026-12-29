@@ -28,6 +28,22 @@ def mask_bias(
     return bias.unsqueeze(1).unsqueeze(1)
 
 
+def probability_gate(
+    mask: torch.Tensor, strength: float = 1.0
+) -> torch.Tensor:
+    """把 ``[0, 1]`` 概率掩码转成乘法值门控 ``p ** strength``。
+
+    与 :func:`mask_bias` 的 ``log(p)`` 加性偏置不同，乘法门控直接作用在
+    注意力 value 通道上，不改变 QK 打分与 softmax 分布，避免停止概率在
+    短前缀时压过内容打分。概率为 0 的位置门控保持为 0。
+    """
+    if strength < 0.0:
+        raise ValueError("strength 不能为负")
+    prob = mask.to(torch.float32).clamp(0.0, 1.0)
+    gate = prob.clamp_min(1e-8).pow(strength)
+    return torch.where(prob > 0, gate, torch.zeros_like(gate))
+
+
 def log_mask_bias(
     log_mask: torch.Tensor, neg: float = -1e4, strength: float = 1.0
 ) -> torch.Tensor:

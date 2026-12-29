@@ -29,7 +29,14 @@ LOSS_SECTIONS: tuple[tuple[str, tuple[str, ...]], ...] = (
     ),
     (
         "length_loss",
-        ("reward", "valid_len", "expected_len", "len_corr", "stop_prob"),
+        (
+            "reward",
+            "valid_len",
+            "expected_len",
+            "len_corr",
+            "stop_prob",
+            "stop_prob_std",
+        ),
     ),
     (
         "reg_loss",
@@ -42,6 +49,9 @@ LOSS_SECTIONS: tuple[tuple[str, tuple[str, ...]], ...] = (
             "cov",
             "mean_sq",
             "norm",
+            "pos_std",
+            "pos_std_min",
+            "pos_norm_min",
         ),
     ),
     (
@@ -50,8 +60,11 @@ LOSS_SECTIONS: tuple[tuple[str, tuple[str, ...]], ...] = (
             "prior_kl",
             "prior_kl_loss",
             "prior_mse",
+            "pos_kl",
             "latent_std",
             "latent_logvar",
+            "pos_logvar",
+            "pos_logvar_min",
         ),
     ),
 )

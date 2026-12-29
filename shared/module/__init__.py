@@ -11,6 +11,7 @@ from .attention_masks import (
     hazard_prefix,
     log_mask_bias,
     mask_bias,
+    probability_gate,
     survival_prefix,
 )
 from .character_embedder import CharacterEmbedder
@@ -50,5 +51,6 @@ __all__ = [
     "log_mask_bias",
     "mask_bias",
     "merge_causal_mask",
+    "probability_gate",
     "survival_prefix",
 ]

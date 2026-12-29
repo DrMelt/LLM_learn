@@ -147,7 +147,7 @@ def parse_args() -> argparse.Namespace:
         "--prob-mask-strength",
         type=float,
         default=None,
-        help="概率掩码强度，缩放注意力偏置中的 log(p)，1 为原始 log(p)",
+        help="概率掩码强度，缩放人类解码器交叉注意力的乘法值门控 p ** strength，1 为原始 p",
     )
     parser.add_argument(
         "--prob-mask-strength-warmup-iters",

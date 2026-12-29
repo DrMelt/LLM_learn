@@ -52,13 +52,13 @@ class EfficientPrior(nn.Module):
                 for _ in range(n_layer)
             ]
         )
-        self.output: nn.Linear = nn.Linear(n_embd, n_embd, bias=False)
+        self.mean_output: nn.Linear = nn.Linear(n_embd, n_embd, bias=False)
         self.logvar_output: nn.Linear = nn.Linear(n_embd, n_embd, bias=True)
 
         self.apply(self._init_weights)
         nn.init.normal_(self.start_embedding, mean=0.0, std=0.02)
         # 残差块堆叠会放大隐藏状态尺度，缩小输出初始权重避免初始 MSE 过大
-        nn.init.normal_(self.output.weight, mean=0.0, std=0.01)
+        nn.init.normal_(self.mean_output.weight, mean=0.0, std=0.01)
         nn.init.normal_(self.logvar_output.weight, mean=0.0, std=0.01)
         nn.init.constant_(self.logvar_output.bias, -3.0)
 
@@ -82,11 +82,11 @@ class EfficientPrior(nn.Module):
         self._parameters.pop("stop_head", None)
 
     def forward(self, z: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-        """输入前缀 z 预测下一位置的均值与对数方差。
+        """输入前缀 z 预测下一位置的先验均值与先验对数方差。
 
         在条件存活语义下，位置 ``t`` 的查询看到的前缀位置均已存活，权重均为 1，
-        因此先验注意力只使用因果掩码。返回 ``(mu, logvar)``，其中
-        ``logvar`` 已裁剪到 ``[LOGVAR_MIN, LOGVAR_MAX]``。
+        因此先验注意力只使用因果掩码。返回 ``(prior_mean, prior_logvar)``，其中
+        ``prior_logvar`` 已裁剪到 ``[LOGVAR_MIN, LOGVAR_MAX]``。
         """
         B, L, _ = z.shape
         if L > self.max_latent_len:
@@ -98,9 +98,9 @@ class EfficientPrior(nn.Module):
         x = self.input_norm(inputs) + self.position_embedding(positions).unsqueeze(0)
         for block in self.blocks:
             x = block(x)
-        mu = self.output(x)
-        logvar = self.logvar_output(x).clamp(LOGVAR_MIN, LOGVAR_MAX)
-        return mu, logvar
+        prior_mean = self.mean_output(x)
+        prior_logvar = self.logvar_output(x).clamp(LOGVAR_MIN, LOGVAR_MAX)
+        return prior_mean, prior_logvar
 
     @torch.no_grad()
     def generate(
@@ -111,8 +111,8 @@ class EfficientPrior(nn.Module):
         """从先验自回归采样固定长度的高效向量序列与全有效 mask。
 
         使用 KV cache 增量解码，每步只计算新位置并采样
-        ``z_t = mu_t + exp(0.5 * logvar_t) * eps``；先验不预测停止位置，
-        有效长度由 ``max_latent_len`` 决定。
+        ``z_t = prior_mean_t + exp(0.5 * prior_logvar_t) * eps``；
+        先验不预测停止位置，有效长度由 ``max_latent_len`` 决定。
         """
         limit = self.max_latent_len if max_latent_len is None else max_latent_len
         limit = min(limit, self.max_latent_len)
@@ -131,9 +131,11 @@ class EfficientPrior(nn.Module):
             for index, block in enumerate(blocks):
                 x, layer_kvs[index] = block.forward_step(x, layer_kvs[index])
             hidden = x[:, 0]
-            mu = self.output(hidden)
-            logvar = self.logvar_output(hidden).clamp(LOGVAR_MIN, LOGVAR_MAX)
-            z = mu + torch.exp(0.5 * logvar) * torch.randn_like(mu)
+            prior_mean = self.mean_output(hidden)
+            prior_logvar = self.logvar_output(hidden).clamp(LOGVAR_MIN, LOGVAR_MAX)
+            z = prior_mean + torch.exp(0.5 * prior_logvar) * torch.randn_like(
+                prior_mean
+            )
             generated.append(z)
             token = z.view(batch_size, 1, -1)
 
