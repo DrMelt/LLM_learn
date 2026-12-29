@@ -29,8 +29,6 @@
     legend[
       #box(width: 0.21cm, height: 0.21cm, fill: rgb("#3d5568"), baseline: -0.02cm)#h(0.05cm)#box(width: 0.21cm, height: 0.21cm, fill: rgb("#eef1f4"), stroke: 0.28pt + rgb("#c3ccd6"), baseline: -0.02cm)#h(0.06cm)可见 / 屏蔽键
       #h(0.14cm)#box(maskgrid(kind: "causal", n: 4, c: 0.050, gap: 0.009))#h(0.05cm)因果掩码
-      #h(0.06cm)$+$#h(0.06cm)#box(maskgrid(kind: "soft-prefix", n: 4, c: 0.050, gap: 0.009))#h(0.05cm)soft_prefix 衰减权重
-      #h(0.10cm)$=>$#h(0.10cm)组合键掩码（(c) 的 `Attn`）
     ]
     v(0.04cm)
     legend[
@@ -157,7 +155,7 @@
 
       tensor(<cin>, 1.55, 2.50, 1.60, [$u$], shape: [$(B, L, d_z)$], kind: "data", size: 6.2pt, shape-size: 5.0pt, h: 1.15),
       op(<cqkv>, 3.738, 2.50, 1.15, 1.15, [QKV], sub: [$d_z -> 3d_z$], kind: "pri", title-size: 5.7pt, sub-size: 5.0pt),
-      attn-box(<catt>, 5.901, 2.50, 1.55, 1.15, kind: "pri", mask: "causal", cross-mask: "soft-prefix", label: [Attn], mask-c: 0.050, label-size: 6.1pt),
+      attn-box(<catt>, 5.901, 2.50, 1.55, 1.15, kind: "pri", mask: "causal", label: [Attn], mask-c: 0.050, label-size: 6.1pt),
       op(<cproj>, 8.064, 2.50, 1.15, 1.15, [Proj], sub: [$d_z -> d_z$], kind: "pri", title-size: 5.7pt, sub-size: 5.0pt),
       plus(<cadd1>, 9.691, 2.50, d: 0.48),
       ..ffn-group("cffn", 11.894, 2.50, "pri", [$d_z -> 4d_z$]),
@@ -181,7 +179,7 @@
       tag(<ctag2>, 11.89, 0.95, [$u_1$], size: 5.0pt),
     ))
     align(center, text(size: 6.8pt, fill: ink)[
-      $u_1 = u + "Attn"(u), ~ u' = u_1 + "FFN"(u_1)$　（`Attn` 键掩码为因果 + 衰减 `soft_prefix`）
+      $u_1 = u + "Attn"(u), ~ u' = u_1 + "FFN"(u_1)$　（`Attn` 使用因果掩码）
     ])
   }, caption: [
     结构总览图中三类重复模块的内部结构。(a) `BidirectionalAttentionBlock`；(b) `DecoderBlock`（交叉注意力→FFN→因果自注意力→FFN）；(c) `CausalTransformerBlock`。箭头为前向数据流，灰色细线为残差连接；模块内标注算子与维度映射。

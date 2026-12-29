@@ -48,7 +48,6 @@ class LLMTranslatorModel(TranslatorTrainingMixin):
         eos_weight: float = 1.0,
         prior_n_layer: int = 4,
         prior_mse_weight: float = 0.1,
-        prior_stop_weight: float = 0.1,
         prob_mask_strength: float = 1.0,
         latent_head_dim: int | None = None,
     ):
@@ -76,7 +75,6 @@ class LLMTranslatorModel(TranslatorTrainingMixin):
             eos_weight=eos_weight,
             prior_n_layer=prior_n_layer,
             prior_mse_weight=prior_mse_weight,
-            prior_stop_weight=prior_stop_weight,
         )
         if prob_mask_strength < 0.0:
             raise ValueError("prob_mask_strength 不能为负")
@@ -94,7 +92,6 @@ class LLMTranslatorModel(TranslatorTrainingMixin):
         self.prob_mask_strength: float = prob_mask_strength
         self.eos_weight: float = eos_weight
         self.prior_mse_weight: float = prior_mse_weight
-        self.prior_stop_weight: float = prior_stop_weight
         self.pad_id: int = vocab_map.stoi[vocab_map.pad_token]
         self.eos_id: int = vocab_map.stoi[vocab_map.eos_token]
         self.last_loss_metrics: dict[str, float | torch.Tensor] = {}
@@ -200,7 +197,6 @@ class LLMTranslatorModel(TranslatorTrainingMixin):
         eos_weight: float,
         prior_n_layer: int,
         prior_mse_weight: float,
-        prior_stop_weight: float,
     ) -> None:
         if num_q_heads < 1 or num_kv_heads < 1 or head_dim < 1 or latent_head_dim < 1:
             raise ValueError(
@@ -216,7 +212,7 @@ class LLMTranslatorModel(TranslatorTrainingMixin):
             raise ValueError("length_price 不能为负")
         if prior_n_layer < 1:
             raise ValueError("prior_n_layer 必须大于 0")
-        if prior_mse_weight < 0.0 or prior_stop_weight < 0.0 or eos_weight < 0.0:
+        if prior_mse_weight < 0.0 or eos_weight < 0.0:
             raise ValueError("prior 与 EOS 损失权重不能为负")
 
     def _init_weights(self, module: nn.Module) -> None:
@@ -235,15 +231,10 @@ class LLMTranslatorModel(TranslatorTrainingMixin):
     def _run_encoder(
         self,
         x: torch.Tensor,
-        key_mask: torch.Tensor | None,
-        key_mask_strength: float = 1.0,
+        attn_mask: torch.Tensor | None = None,
     ) -> torch.Tensor:
         for block in self.encoder_blocks:
-            x = block(
-                x,
-                key_mask=key_mask,
-                key_mask_strength=key_mask_strength,
-            )
+            x = block(x, attn_mask=attn_mask)
         return x
 
     def _run_decoder(
@@ -251,15 +242,17 @@ class LLMTranslatorModel(TranslatorTrainingMixin):
         blocks: nn.ModuleList,
         memory: torch.Tensor,
         queries: torch.Tensor,
-        self_key_mask: torch.Tensor | None,
-        cross_key_mask: torch.Tensor | None,
+        self_key_mask: torch.Tensor | None = None,
+        cross_key_mask: torch.Tensor | None = None,
         self_key_mask_strength: float = 1.0,
         cross_key_mask_strength: float = 1.0,
+        cross_attn_mask: torch.Tensor | None = None,
     ) -> torch.Tensor:
         for block in blocks:
             queries = block(
                 memory,
                 queries,
+                cross_attn_mask=cross_attn_mask,
                 self_key_mask=self_key_mask,
                 cross_key_mask=cross_key_mask,
                 self_key_mask_strength=self_key_mask_strength,
@@ -278,7 +271,8 @@ class LLMTranslatorModel(TranslatorTrainingMixin):
     ]:
         """源编码 → 潜查询提取高效向量，并返回停止相关量。
 
-        ``has_padding=False`` 时输入不含 PAD，跳过源掩码以走 SDPA 无掩码快速路径。
+        ``has_padding=False`` 时输入不含 PAD，跳过源掩码以走 SDPA 无掩码快速路径；
+        ``has_padding=True`` 时源布尔掩码一次构造并在编码器与潜解码器交叉注意力中复用。
         潜查询直接取 ``efficient_position``（``latent_dim``），由工作在
         ``latent_dim`` 的潜向量提取解码器对 ``memory_x`` 做交叉注意力，再经同维
         线性映射 ``latent_output_projection`` 与 ``latent_norm`` 得到 ``z``。
@@ -291,11 +285,16 @@ class LLMTranslatorModel(TranslatorTrainingMixin):
         if T > self.max_data_len:
             raise ValueError("输入长度超过 max_data_len")
         source_mask = (idx != self.pad_id) if has_padding else None
+        source_attn_mask = (
+            module.key_mask_to_attn_mask(source_mask)
+            if source_mask is not None
+            else None
+        )
         positions = torch.arange(T, device=idx.device)
         human_emb = self.human_embedding(idx) + self.human_source_position(
             positions
         ).unsqueeze(0)
-        memory_x = self._run_encoder(human_emb, key_mask=source_mask)
+        memory_x = self._run_encoder(human_emb, attn_mask=source_attn_mask)
 
         latent_positions = torch.arange(self.max_latent_len, device=idx.device)
         latent_queries = (
@@ -306,7 +305,7 @@ class LLMTranslatorModel(TranslatorTrainingMixin):
             memory_x,
             latent_queries,
             self_key_mask=None,
-            cross_key_mask=source_mask,
+            cross_attn_mask=source_attn_mask,
         )
         z = self.latent_norm(self.latent_output_projection(latent_hidden))
         # 停止头输出 stop-after hazard：读取 z_t 后决定是否继续保留 z_{t+1}；
@@ -343,15 +342,25 @@ class LLMTranslatorModel(TranslatorTrainingMixin):
         has_padding: bool = True,
         cross_key_mask: torch.Tensor | None = None,
         cross_key_mask_strength: float = 1.0,
+        cross_attn_mask: torch.Tensor | None = None,
+        right_padding: bool = False,
     ) -> torch.Tensor:
+        """运行人类解码器；``right_padding=True`` 时利用右侧 padding 跳过自掩码。
+
+        仅在调用方保证 padding 只出现在序列右侧时才能跳过人类解码器自注意力
+        的键掩码：因果掩码会阻止有效 query 看到右侧 pad，且 pad 位置输出由 CE
+        忽略。默认 ``right_padding=False`` 保持对所有非右侧 padding 的兼容。
+        """
         B = prefix_tokens.shape[0]
         queries = self._human_queries(prefix_tokens)
-        if has_padding:
+        if has_padding and not right_padding:
             prefix_valid = prefix_tokens != self.pad_id
             first_valid = torch.ones(
                 (B, 1), dtype=torch.bool, device=prefix_tokens.device
             )
-            self_mask = torch.cat([first_valid, prefix_valid], dim=1)
+            self_mask: torch.Tensor | None = torch.cat(
+                [first_valid, prefix_valid], dim=1
+            )
         else:
             self_mask = None
         hidden = self._run_decoder(
@@ -359,8 +368,11 @@ class LLMTranslatorModel(TranslatorTrainingMixin):
             z,
             queries,
             self_key_mask=self_mask,
-            cross_key_mask=cross_key_mask,
+            cross_key_mask=(
+                None if cross_attn_mask is not None else cross_key_mask
+            ),
             cross_key_mask_strength=cross_key_mask_strength,
+            cross_attn_mask=cross_attn_mask,
         )
         return self._human_finalize(hidden)
 
@@ -375,6 +387,8 @@ class LLMTranslatorModel(TranslatorTrainingMixin):
         has_padding: bool = True,
         cross_key_mask: torch.Tensor | None = None,
         cross_key_mask_strength: float = 1.0,
+        cross_attn_mask: torch.Tensor | None = None,
+        right_padding: bool = False,
     ) -> torch.Tensor:
         hidden = self._human_hidden(
             z,
@@ -382,6 +396,8 @@ class LLMTranslatorModel(TranslatorTrainingMixin):
             has_padding,
             cross_key_mask,
             cross_key_mask_strength,
+            cross_attn_mask,
+            right_padding=right_padding,
         )
         return self.human_unembed(hidden)
 
@@ -394,6 +410,7 @@ class LLMTranslatorModel(TranslatorTrainingMixin):
         idx: torch.Tensor,
         targets: torch.Tensor | None = None,
         has_padding: bool = True,
+        right_padding: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
         z, cross_mask, valid_hard, soft_len, stop_prob = self._efficient_source(
             idx, has_padding
@@ -402,16 +419,18 @@ class LLMTranslatorModel(TranslatorTrainingMixin):
             raise ValueError("目标长度超过 max_data_len")
         target_ids = idx if targets is None else targets
         strength = self._effective_prob_mask_strength()
+        cross_attn_mask = module.key_mask_to_attn_mask(cross_mask, strength)
         logits = self._human_outputs(
             z,
             target_ids[:, :-1],
             has_padding,
-            cross_key_mask=cross_mask,
-            cross_key_mask_strength=strength,
+            cross_attn_mask=cross_attn_mask,
+            right_padding=right_padding,
         )
         if targets is None:
             return logits, None
 
+        input_len = (idx != self.pad_id).to(torch.float32).sum(dim=1)
         total, self.last_loss_metrics, self.last_loss_terms = compute_losses(
             logits=logits,
             targets=targets,
@@ -428,8 +447,8 @@ class LLMTranslatorModel(TranslatorTrainingMixin):
             max_latent_len=self.max_latent_len,
             length_price=self._effective_length_price(),
             prior_mse_weight=self.prior_mse_weight,
-            prior_stop_weight=self.prior_stop_weight,
-            prior_mask_strength=strength,
+            mask_strength=strength,
+            input_len=input_len,
         )
         return logits, total
 
@@ -462,6 +481,14 @@ class LLMTranslatorModel(TranslatorTrainingMixin):
         self_kvs: list[tuple[torch.Tensor, torch.Tensor] | None] = [None] * len(
             decoder_blocks
         )
+        cross_attn_mask = (
+            module.key_mask_to_attn_mask(
+                cross_key_mask,
+                cross_key_mask_strength,
+            )
+            if cross_key_mask is not None
+            else None
+        )
         valid_buf = torch.ones((batch_size, steps), dtype=torch.bool, device=device)
 
         def step_outputs(t: int, prev_token: torch.Tensor | None) -> torch.Tensor:
@@ -487,8 +514,7 @@ class LLMTranslatorModel(TranslatorTrainingMixin):
                     self_kvs[index],
                     cross_kvs[index],
                     self_key_mask=self_mask,
-                    cross_key_mask=cross_key_mask,
-                    cross_key_mask_strength=cross_key_mask_strength,
+                    cross_attn_mask=cross_attn_mask,
                 )
             return self.human_unembed(self._human_finalize(hidden)).squeeze(1)
 
@@ -506,14 +532,19 @@ class LLMTranslatorModel(TranslatorTrainingMixin):
     def decode_efficient(
         self,
         z: torch.Tensor,
-        valid_mask: torch.Tensor,
+        valid_mask: torch.Tensor | None = None,
         max_new_tokens: int | None = None,
         temperature: float = 0.0,
         stop_on_eos: bool = True,
     ) -> torch.Tensor:
-        """把任意高效向量序列解码为人类文本，遇到 EOS 即结束。"""
+        """把任意高效向量序列解码为人类文本，遇到 EOS 即结束。
+
+        ``valid_mask`` 为 ``None`` 或全为真时跳过交叉注意力掩码。
+        """
         if z.shape[1] > self.max_latent_len:
             raise ValueError("高效序列长度超过 max_latent_len")
+        if valid_mask is not None and bool((valid_mask == 1).all()):
+            valid_mask = None
         strength = self._effective_prob_mask_strength()
         steps = (
             self.max_data_len
@@ -531,16 +562,21 @@ class LLMTranslatorModel(TranslatorTrainingMixin):
 
     @torch.no_grad()
     def eval_reconstruction(
-        self, idx: torch.Tensor, targets: torch.Tensor, has_padding: bool = True
+        self,
+        idx: torch.Tensor,
+        targets: torch.Tensor,
+        has_padding: bool = True,
+        right_padding: bool = False,
     ) -> tuple[torch.Tensor, float, float]:
         """评估用一次前向返回 logits 与 EOS 指标，避免重复编码。"""
         z, cross_mask, _, _, _ = self._efficient_source(idx, has_padding)
+        strength = self._effective_prob_mask_strength()
         logits = self._human_outputs(
             z,
             targets[:, :-1],
             has_padding,
-            cross_key_mask=cross_mask,
-            cross_key_mask_strength=self._effective_prob_mask_strength(),
+            cross_attn_mask=module.key_mask_to_attn_mask(cross_mask, strength),
+            right_padding=right_padding,
         )
         valid = targets != self.pad_id
         target_eos = targets == self.eos_id

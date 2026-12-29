@@ -29,6 +29,27 @@ def _causal_mask(
     return mask
 
 
+def merge_causal_mask(attn_mask: torch.Tensor, length: int) -> torch.Tensor:
+    """把加性/布尔掩码与同长度因果掩码合并，供多层共享避免逐层重复构造。"""
+    if attn_mask.dtype == torch.bool:
+        return attn_mask & _causal_mask(length, length, attn_mask.device, torch.bool)
+    causal = _causal_mask(length, length, attn_mask.device, attn_mask.dtype)
+    return attn_mask + causal
+
+
+def key_mask_to_attn_mask(
+    key_mask: torch.Tensor,
+    key_mask_strength: float = 1.0,
+) -> torch.Tensor:
+    """把逐键布尔或概率掩码转换为可复用的 SDPA 原生掩码。"""
+    if key_mask_strength < 0.0:
+        raise ValueError("strength 不能为负")
+    if key_mask.dtype == torch.bool:
+        # 布尔掩码保持布尔：SDPA 优先走原生掩码路径，避免物化浮点偏置
+        return key_mask.unsqueeze(1).unsqueeze(1)
+    return mask_bias(key_mask, strength=key_mask_strength)
+
+
 def _resolve_attn_mask(
     attn_mask: torch.Tensor | None,
     key_mask: torch.Tensor | None,
@@ -39,7 +60,7 @@ def _resolve_attn_mask(
         return attn_mask
     if attn_mask is not None:
         raise ValueError("attn_mask 与 key_mask 不能同时提供")
-    return mask_bias(key_mask, strength=key_mask_strength)
+    return key_mask_to_attn_mask(key_mask, key_mask_strength)
 
 
 def _match_mask_dtype(
@@ -50,6 +71,48 @@ def _match_mask_dtype(
     if attn_mask is None or attn_mask.dtype == torch.bool or attn_mask.dtype == dtype:
         return attn_mask
     return attn_mask.to(dtype=dtype)
+
+
+def _sdpa(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    attn_mask: torch.Tensor | None,
+    *,
+    is_causal: bool = False,
+    enable_gqa: bool = False,
+) -> torch.Tensor:
+    """调用 SDPA；若后端不接受布尔掩码，则回退为兼容的加性掩码。"""
+    try:
+        return F.scaled_dot_product_attention(
+            q,
+            k,
+            v,
+            attn_mask=attn_mask,
+            is_causal=is_causal,
+            enable_gqa=enable_gqa,
+        )
+    except torch.OutOfMemoryError:
+        # 显存不足不是“不支持布尔掩码”，直接向上抛出，避免二次分配掩盖 OOM
+        raise
+    except (RuntimeError, NotImplementedError):
+        if attn_mask is None or attn_mask.dtype != torch.bool:
+            raise
+        additive = torch.zeros(
+            attn_mask.shape,
+            dtype=q.dtype,
+            device=attn_mask.device,
+        )
+        # 用 -inf 保持布尔掩码语义：全屏蔽行与布尔掩码一致输出 0
+        additive.masked_fill_(~attn_mask, float("-inf"))
+        return F.scaled_dot_product_attention(
+            q,
+            k,
+            v,
+            attn_mask=additive,
+            is_causal=is_causal,
+            enable_gqa=enable_gqa,
+        )
 
 
 def _validate_head_config(
@@ -143,17 +206,13 @@ class CausalSelfAttention(nn.Module):
             q.dtype,
         )
         if attn_mask is not None and is_causal:
-            causal_mask = _causal_mask(T, T, x.device, attn_mask.dtype)
-            if attn_mask.dtype == torch.bool:
-                attn_mask = attn_mask & causal_mask
-            else:
-                attn_mask = attn_mask + causal_mask
+            attn_mask = merge_causal_mask(attn_mask, T)
             is_causal = False
-        out = F.scaled_dot_product_attention(
+        out = _sdpa(
             q,
             k,
             v,
-            attn_mask=attn_mask,
+            attn_mask,
             is_causal=is_causal,
             enable_gqa=self._enable_gqa,
         )
@@ -179,11 +238,11 @@ class CausalSelfAttention(nn.Module):
             k = torch.cat([kv_cache[0], k], dim=2)
             v = torch.cat([kv_cache[1], v], dim=2)
         # 当前位置位于序列末尾，对已有前缀全可见，无需因果掩码
-        out = F.scaled_dot_product_attention(
+        out = _sdpa(
             q,
             k,
             v,
-            attn_mask=_match_mask_dtype(
+            _match_mask_dtype(
                 _resolve_attn_mask(attn_mask, key_mask, key_mask_strength),
                 q.dtype,
             ),
@@ -236,11 +295,11 @@ class BidirectionalSelfAttention(nn.Module):
         q = _split_heads(q, self.num_q_heads, self.head_dim)
         k = _split_heads(k, self.num_kv_heads, self.head_dim)
         v = _split_heads(v, self.num_kv_heads, self.head_dim)
-        out = F.scaled_dot_product_attention(
+        out = _sdpa(
             q,
             k,
             v,
-            attn_mask=_match_mask_dtype(
+            _match_mask_dtype(
                 _resolve_attn_mask(attn_mask, key_mask, key_mask_strength),
                 q.dtype,
             ),
@@ -301,11 +360,11 @@ class CrossAttention(nn.Module):
             self.head_dim,
         )
         k, v = self.project_key_value(a)
-        out = F.scaled_dot_product_attention(
+        out = _sdpa(
             q,
             k,
             v,
-            attn_mask=_match_mask_dtype(
+            _match_mask_dtype(
                 _resolve_attn_mask(attn_mask, key_mask, key_mask_strength),
                 q.dtype,
             ),
@@ -327,11 +386,11 @@ class CrossAttention(nn.Module):
             self.num_q_heads,
             self.head_dim,
         )
-        out = F.scaled_dot_product_attention(
+        out = _sdpa(
             q,
             kv[0],
             kv[1],
-            attn_mask=_match_mask_dtype(
+            _match_mask_dtype(
                 _resolve_attn_mask(attn_mask, key_mask, key_mask_strength),
                 q.dtype,
             ),

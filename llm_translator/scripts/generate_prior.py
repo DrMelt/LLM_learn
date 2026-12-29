@@ -21,7 +21,6 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--max-latent-len", type=int, default=0)
     parser.add_argument("--max-new-tokens", type=int, default=0)
     parser.add_argument("--temperature", type=float, default=0.0)
-    parser.add_argument("--latent-stop-threshold", type=float, default=0.5)
     parser.add_argument("--stop-on-eos", action="store_true", default=True)
     parser.add_argument("--no-stop-on-eos", dest="stop_on_eos", action="store_false")
     parser.add_argument(
@@ -68,7 +67,6 @@ def main() -> None:
             z, valid_mask = prior.generate(
                 batch_size=1,
                 max_latent_len=max_latent_len,
-                stop_threshold=args.latent_stop_threshold,
             )
             human = codec.decode_efficient(
                 z,
@@ -83,9 +81,7 @@ def main() -> None:
             while ids and ids[-1] == codec.pad_id:
                 ids.pop()
             text = codec.vocab_map.decode(ids)
-            outputs.append(
-                f"样本 {index} 有效高效长度 {int(valid_mask[0].sum())}\n{text}"
-            )
+            outputs.append(f"样本 {index} 高效长度 {int(valid_mask[0].sum())}\n{text}")
             print(outputs[-1])
 
     resolve(args.out).write_text("\n\n".join(outputs), encoding="utf-8")

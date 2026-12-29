@@ -1,5 +1,6 @@
 import argparse
 import pickle
+from contextlib import suppress
 from pathlib import Path
 
 import torch
@@ -28,6 +29,30 @@ def _bf16_supported(device: torch.device) -> bool:
             or caps.get("sve2_bf16")
         )
     return torch.amp.is_autocast_available(device.type)
+
+
+def _configure_matmul_precision(
+    device: torch.device, enabled: bool = True
+) -> None:
+    """配置加速器的 FP32 矩阵乘精度；CPU 保持 PyTorch 默认精度。"""
+    if device.type == "cpu":
+        return
+    torch.set_float32_matmul_precision("high" if enabled else "highest")
+    # 原生全局接口不一定覆盖第三方加速器（如 MUSA），
+    # 对暴露 allow_tf32 的后端同步设置其精度开关。
+    backend_names = [device.type]
+    if device.type == "musa":
+        backend_names.extend(("musa", "mudnn"))
+    for backend_name in dict.fromkeys(backend_names):
+        backend = getattr(torch.backends, backend_name, None)
+        if backend is None:
+            continue
+        for target in (getattr(backend, "matmul", None), backend):
+            if target is None:
+                continue
+            with suppress(Exception):
+                if hasattr(target, "allow_tf32"):
+                    target.allow_tf32 = enabled
 
 
 def _fp16_supported(device: torch.device) -> bool:
@@ -61,7 +86,10 @@ def parse_args() -> argparse.Namespace:
         help="快速验证模式：小批量、短序列、少量步数且不保存模型",
     )
     parser.add_argument(
-        "--max-steps", type=int, default=None, help="最多训练步数，0 表示无限训练"
+        "--max-steps",
+        type=int,
+        default=None,
+        help="训练总步数（必须大于 0，且与 --total-steps 一致；缺省时由 --total-steps 推导）",
     )
     parser.add_argument("--batch-size", type=int, default=None, help="单次前向批量")
     parser.add_argument("--accum-steps", type=int, default=None, help="梯度累积步数")
@@ -85,6 +113,24 @@ def parse_args() -> argparse.Namespace:
         help="从模型目录最新 checkpoint 续训",
     )
     parser.add_argument("--warmup-iters", type=int, default=None, help="学习率预热步数")
+    parser.add_argument(
+        "--total-steps",
+        type=int,
+        default=None,
+        help="WSD 学习率调度的总步数（预热 + 稳定 + 衰减）",
+    )
+    parser.add_argument(
+        "--stable-frac",
+        type=float,
+        default=None,
+        help="WSD 稳定段终点占总步数的比例，其后线性衰减到 --decay-eta-min",
+    )
+    parser.add_argument(
+        "--decay-eta-min",
+        type=float,
+        default=None,
+        help="WSD 衰减末段的学习率下限",
+    )
     parser.add_argument(
         "--length-price",
         type=float,
@@ -167,19 +213,26 @@ def parse_args() -> argparse.Namespace:
         default=1024.0,
         help="FP16 GradScaler 初始损失缩放倍数，仅 --fp16 时生效（默认 1024）",
     )
+    parser.add_argument(
+        "--no-tf32",
+        action="store_true",
+        help="禁用加速器上 FP32 矩阵乘的 TF32 加速（默认开启）",
+    )
     args = parser.parse_args()
+    warmup_explicit = args.warmup_iters is not None
 
     normal_defaults = {
-        "max_steps": 0,
         "batch_size": 64,
         "accum_steps": 8,
         "eval_interval": 100,
-        "eval_iters": 10,
-        "eval_batch_size": 8,
+        "eval_iters": 20,
+        "eval_batch_size": 16,
         "max_data_len": 256,
         "data_limit": 0,
         "save_iters": 1000,
         "warmup_iters": 4096,
+        "stable_frac": 0.8,
+        "decay_eta_min": 1e-5,
         "length_price": 0.01,
         "length_price_warmup_iters": 1000,
         "prob_mask_strength": 1.0,
@@ -192,7 +245,6 @@ def parse_args() -> argparse.Namespace:
         "latent_head_dim": 32,
     }
     quick_defaults = {
-        "max_steps": 20,
         "batch_size": 16,
         "accum_steps": 1,
         "eval_interval": 5,
@@ -201,7 +253,9 @@ def parse_args() -> argparse.Namespace:
         "max_data_len": 64,
         "data_limit": 2000,
         "save_iters": 0,
-        "warmup_iters": 20,
+        "warmup_iters": 10,
+        "stable_frac": 0.75,
+        "decay_eta_min": 1e-5,
         "length_price": 0.01,
         "length_price_warmup_iters": 10,
         "prob_mask_strength": 1.0,
@@ -217,13 +271,38 @@ def parse_args() -> argparse.Namespace:
     for key, value in defaults.items():
         if getattr(args, key) is None:
             setattr(args, key, value)
+    default_steps = 20 if args.quick else 160000
+    if args.max_steps is None:
+        args.max_steps = (
+            args.total_steps if args.total_steps is not None else default_steps
+        )
+    if args.total_steps is None:
+        args.total_steps = args.max_steps if args.max_steps > 0 else default_steps
 
     if args.max_data_len < 2 or args.max_data_len > 256:
         parser.error("--max-data-len 必须在 2 到 256 之间")
     if args.max_steps < 0 or args.data_limit < 0 or args.warmup_iters < 1:
         parser.error("--max-steps、--data-limit 不能为负，--warmup-iters 必须大于 0")
+    if args.max_steps == 0:
+        parser.error("WSD 调度需要有限的训练步数，--max-steps 必须大于 0")
     if args.grad_log_interval < 0:
         parser.error("--grad-log-interval 不能为负")
+    if args.total_steps < 2:
+        parser.error("--max-steps 与 --total-steps 必须大于 1")
+    if args.max_steps != args.total_steps:
+        parser.error("--max-steps 必须与 --total-steps 相同")
+    # 未显式指定 warmup 时，为短训练自动收缩到总步数的约 1/10
+    if not warmup_explicit and args.warmup_iters >= args.total_steps:
+        args.warmup_iters = max(1, args.total_steps // 10)
+    if args.warmup_iters >= args.total_steps:
+        parser.error("--warmup-iters 必须小于 --total-steps")
+    if not 0.0 < args.stable_frac <= 1.0:
+        parser.error("--stable-frac 必须位于 (0, 1] 之间")
+    if args.decay_eta_min < 0:
+        parser.error("--decay-eta-min 不能为负")
+    stable_steps = int(round(args.total_steps * args.stable_frac))
+    if stable_steps < args.warmup_iters:
+        parser.error("--stable-frac 过小，稳定段必须不短于预热步数")
     if args.length_bucket_size < 0:
         parser.error("--length-bucket-size 不能为负")
     if args.num_q_heads < 1 or args.num_kv_heads < 1:
@@ -297,8 +376,13 @@ def _print_launch_info(args: argparse.Namespace, train_env: model_env.TrainEnv) 
         device_rows.append(
             ("gpu", torch.cuda.get_device_name(train_env.device))
         )
+    no_tf32 = getattr(args, "no_tf32", False)
     precision_label = {
-        "fp32": "fp32",
+        "fp32": (
+            "fp32 (TF32 matmul)"
+            if train_env.device.type != "cpu" and not no_tf32
+            else "fp32"
+        ),
         "bf16": "bf16 (autocast)",
         "fp16": (
             "fp16 (autocast + GradScaler, "
@@ -351,8 +435,7 @@ def _print_launch_info(args: argparse.Namespace, train_env: model_env.TrainEnv) 
                     "weights",
                     (
                         f"eos={model.eos_weight}  "
-                        f"prior_mse={model.prior_mse_weight}  "
-                        f"prior_stop={model.prior_stop_weight}"
+                        f"prior_mse={model.prior_mse_weight}"
                     ),
                 ),
                 (
@@ -392,8 +475,10 @@ def _print_launch_info(args: argparse.Namespace, train_env: model_env.TrainEnv) 
         (
             "schedule",
             (
-                f"max_steps={args.max_steps or 'inf'}  save_iters={args.save_iters}  "
-                f"warmup_iters={args.warmup_iters}"
+                f"max_steps={args.max_steps}  save_iters={args.save_iters}  "
+                f"warmup_iters={args.warmup_iters}  total_steps={args.total_steps}  "
+                f"stable_frac={args.stable_frac:g}  "
+                f"decay_eta_min={args.decay_eta_min:g}"
             ),
         ),
         (
@@ -453,6 +538,7 @@ def train() -> None:
     data_dir = DATA_BUFFER / "wikitext-103-raw"
 
     train_env = model_env.TrainEnv()
+    _configure_matmul_precision(train_env.device, enabled=not args.no_tf32)
     train_env.setup_tensorboard(args.log_dir)
 
     if not args.load_model:
@@ -480,7 +566,6 @@ def train() -> None:
             eos_weight=1.0,
             prior_n_layer=4,
             prior_mse_weight=0.1,
-            prior_stop_weight=0.1,
             prob_mask_strength=args.prob_mask_strength,
         )
         train_env.set_model(model)
@@ -497,6 +582,11 @@ def train() -> None:
         ):
             raise RuntimeError("checkpoint 与当前结构不兼容，请重新训练")
     assert train_env.model is not None
+    if args.load_model and train_env.model.iter_n >= args.total_steps:
+        raise RuntimeError(
+            f"checkpoint 步数 {train_env.model.iter_n} 已达到 --total-steps {args.total_steps}，"
+            "请增大 --total-steps 或新建模型"
+        )
     train_env.model.grad_log_interval = args.grad_log_interval
     train_env.model.length_price = args.length_price
     train_env.model.length_price_warmup_iters = args.length_price_warmup_iters
@@ -511,11 +601,11 @@ def train() -> None:
     train_env.setup_optimizers(
         learning_rate=2e-4,
         warmup_iters=args.warmup_iters,
-        cos_T_0=1024 * 16,
-        cos_T_mult=2,
-        cos_eta_min=1e-7,
         precision=args.precision,
         fp16_init_scale=args.fp16_init_scale,
+        total_steps=args.total_steps,
+        stable_steps=int(round(args.total_steps * args.stable_frac)),
+        decay_eta_min=args.decay_eta_min,
     )
 
     train_env.load_data(

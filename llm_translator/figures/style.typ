@@ -150,11 +150,11 @@
 }
 
 
-// 4×4 注意力掩码图标：深色格表示可见的键位置，列方向深浅表示 soft_prefix 软权重。
+// 4×4 注意力掩码图标：深色格表示可见的键位置，soft-prefix 列方向深浅表示存活概率权重。
 // full = 双向全可见；causal = 下三角因果；key = 逐键掩码（末列被屏蔽）；
 // causal-key = 因果 + 逐键掩码（末列被屏蔽，用于人类解码器前缀 PAD）；
-// soft-prefix = 按列衰减的软掩码；
-// causal-soft-prefix = 因果掩码叠加按列衰减的 soft_prefix 软权重。
+// soft-prefix = 绝对存活概率软掩码（按列衰减）；
+// causal-soft-prefix = 因果 + soft-prefix 软掩码。
 #let maskgrid(kind: "full", n: 4, c: 0.060, gap: 0.010) = {
   let soft-fills = (
     rgb("#3d5568"),

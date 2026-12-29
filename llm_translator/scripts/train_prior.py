@@ -40,13 +40,6 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--lr", type=float, default=2e-4)
     parser.add_argument("--weight-decay", type=float, default=0.01)
     parser.add_argument("--mse-weight", type=float, default=1.0)
-    parser.add_argument("--stop-weight", type=float, default=0.1)
-    parser.add_argument(
-        "--mask-strength",
-        type=float,
-        default=1.0,
-        help="概率掩码强度，缩放先验注意力偏置中的 log(p)",
-    )
     parser.add_argument("--n-layer", type=int, default=4)
     parser.add_argument("--num-q-heads", type=int, default=None)
     parser.add_argument("--num-kv-heads", type=int, default=None)
@@ -60,8 +53,6 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--rebuild-cache", action="store_true")
     parser.add_argument("--log-interval", type=int, default=50)
     args = parser.parse_args()
-    if args.mask_strength < 0:
-        parser.error("--mask-strength 不能为负")
     if args.head_dim is not None and args.head_dim < 1:
         parser.error("--head-dim 必须大于 0")
     if args.num_q_heads is not None and args.num_q_heads < 1:
@@ -206,16 +197,12 @@ def prior_loss(
     z: torch.Tensor,
     stop_prob: torch.Tensor,
     mse_weight: float,
-    stop_weight: float,
-    mask_strength: float = 1.0,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+) -> tuple[torch.Tensor, torch.Tensor]:
     return prior_losses(
         prior,
         z,
         stop_prob,
         mse_weight,
-        stop_weight,
-        mask_strength=mask_strength,
     )
 
 
@@ -226,33 +213,27 @@ def evaluate_prior(
     stop_prob: torch.Tensor,
     batch_size: int,
     mse_weight: float,
-    stop_weight: float,
-    mask_strength: float = 1.0,
-) -> tuple[float, float, float, float]:
+) -> tuple[float, float]:
     prior.eval()
-    totals = [0.0, 0.0, 0.0, 0.0]
+    totals = [0.0, 0.0]
     count = 0
     for start in range(0, z.shape[0], batch_size):
         zb = z[start : start + batch_size].to(DEVICE, torch.float32)
         sb = stop_prob[start : start + batch_size].to(DEVICE, torch.float32)
-        loss, mse, stop_loss, stop_accuracy = prior_loss(
+        loss, mse = prior_loss(
             prior,
             zb,
             sb,
             mse_weight,
-            stop_weight,
-            mask_strength=mask_strength,
         )
         batch_count = zb.shape[0]
         totals[0] += float(loss) * batch_count
         totals[1] += float(mse) * batch_count
-        totals[2] += float(stop_loss) * batch_count
-        totals[3] += float(stop_accuracy) * batch_count
         count += batch_count
     prior.train()
     if count == 0:
-        return 0.0, 0.0, 0.0, 0.0
-    return tuple(value / count for value in totals)  # type: ignore[return-value]
+        return 0.0, 0.0
+    return totals[0] / count, totals[1] / count
 
 
 def train_prior(args: argparse.Namespace) -> None:
@@ -318,13 +299,11 @@ def train_prior(args: argparse.Namespace) -> None:
             indices = permutation[start : start + args.batch_size]
             zb = train_z[indices].to(DEVICE, torch.float32)
             sb = train_stop[indices].to(DEVICE, torch.float32)
-            loss, mse, stop_loss, stop_accuracy = prior_loss(
+            loss, mse = prior_loss(
                 prior,
                 zb,
                 sb,
                 args.mse_weight,
-                args.stop_weight,
-                mask_strength=args.mask_strength,
             )
             optimizer.zero_grad(set_to_none=True)
             loss.backward()
@@ -336,24 +315,19 @@ def train_prior(args: argparse.Namespace) -> None:
                 print(
                     f"epoch {epoch}\tstep {step}\t"
                     f"loss {float(loss.detach()):.2f}\t"
-                    f"mse {float(mse.detach()):.2f}\t"
-                    f"stop {float(stop_loss.detach()):.2f}\t"
-                    f"stop_acc {float(stop_accuracy):.2f}"
+                    f"mse {float(mse.detach()):.2f}"
                 )
 
-        val_loss, val_mse, val_stop_loss, val_acc = evaluate_prior(
+        val_loss, val_mse = evaluate_prior(
             prior,
             val_z,
             val_stop,
             args.batch_size,
             args.mse_weight,
-            args.stop_weight,
-            args.mask_strength,
         )
         print(
             f"epoch {epoch} 完成\tval_loss {val_loss:.2f}\t"
-            f"val_mse {val_mse:.2f}\tval_stop {val_stop_loss:.2f}\t"
-            f"val_stop_acc {val_acc:.2f}\t"
+            f"val_mse {val_mse:.2f}\t"
             f"{time.time() - start_time:.1f}s"
         )
         torch.save(prior, cache_dir / f"prior_{epoch}.pth")

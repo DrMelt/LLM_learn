@@ -11,7 +11,7 @@ from rich.cells import cell_len
 from rich.console import Console, Group
 from rich.table import Table
 from rich.text import Text
-from torch.optim.lr_scheduler import LRScheduler
+from torch.optim.lr_scheduler import CosineAnnealingWarmRestarts, LRScheduler
 from torch.utils.tensorboard import SummaryWriter
 from torchinfo import summary
 
@@ -29,7 +29,7 @@ LOSS_SECTIONS: tuple[tuple[str, tuple[str, ...]], ...] = (
     ),
     (
         "length_loss",
-        ("reward", "valid_len", "expected_len", "stop_prob"),
+        ("reward", "valid_len", "expected_len", "len_corr", "stop_prob"),
     ),
     (
         "reg_loss",
@@ -48,10 +48,7 @@ LOSS_SECTIONS: tuple[tuple[str, tuple[str, ...]], ...] = (
         "prior_loss",
         (
             "prior_mse",
-            "prior_stop",
-            "prior_stop_acc",
             "prior_mse_loss",
-            "prior_stop_loss",
         ),
     ),
 )
@@ -526,6 +523,130 @@ def latest_model_path(model_dir: Path) -> Path:
     return max(candidates, key=lambda item: item[0])[1]
 
 
+class WarmupCosineAnnealingWarmRestarts(CosineAnnealingWarmRestarts):
+    """余弦退火重启调度器：每次 warm restart 后先线性预热再做余弦退火。
+
+    首次周期由外层预热（如 ``SequentialLR`` 中的 ``LinearLR``）负责，不叠加
+    重启预热；只有发生重启的周期才在开头加入 ``restart_warmup_iters`` 步线性
+    预热，并把余弦退火压缩到该周期剩余的步数上，使每次重启都从 ``eta_min``
+    平滑升起，避免学习率一步跳回峰值造成的震荡。
+    """
+
+    def __init__(
+        self,
+        optimizer: torch.optim.Optimizer,
+        T_0: int,
+        T_mult: int = 1,
+        eta_min: float = 0.0,
+        restart_warmup_iters: int = 0,
+        last_epoch: int = -1,
+    ) -> None:
+        if restart_warmup_iters < 0:
+            raise ValueError("restart_warmup_iters 不能为负")
+        if restart_warmup_iters >= T_0:
+            raise ValueError("restart_warmup_iters 必须小于 T_0")
+        self.restart_warmup_iters = restart_warmup_iters
+        super().__init__(
+            optimizer,
+            T_0=T_0,
+            T_mult=T_mult,
+            eta_min=eta_min,
+            last_epoch=last_epoch,
+        )
+
+    def get_lr(self) -> list[float | torch.Tensor]:
+        # last_epoch < T_0 时仍处于首个周期，由外层预热负责，保持原始余弦
+        if self.restart_warmup_iters <= 0 or self.last_epoch < self.T_0:
+            return super().get_lr()
+        warmup_iters = self.restart_warmup_iters
+        if self.T_cur < warmup_iters:
+            # 从 eta_min 起步，经 warmup_iters 步线性升到峰值
+            factor = self.T_cur / warmup_iters
+        else:
+            remaining = max(self.T_i - warmup_iters - 1, 1)
+            cosine_pos = min(self.T_cur - warmup_iters, remaining) / remaining
+            factor = 0.5 * (1.0 + math.cos(math.pi * cosine_pos))
+        return [
+            self.eta_min + (base_lr - self.eta_min) * factor
+            for base_lr in self.base_lrs
+        ]
+
+
+class WarmupStableDecayLR(LRScheduler):
+    """WSD 学习率调度器：线性预热 → 稳定段 → 末段衰减。
+
+    第 0 步学习率从 ``base_lr * start_factor`` 起步，在 ``warmup_iters`` 步内
+    线性升到峰值；随后在 ``stable_iters`` 之前保持峰值；最后在剩余步数内按
+    ``decay_shape`` 衰减到 ``eta_min``。``stable_iters`` 缺省时等于总步数，
+    即不做衰减。
+    """
+
+    def __init__(
+        self,
+        optimizer: torch.optim.Optimizer,
+        total_iters: int,
+        warmup_iters: int,
+        stable_iters: int | None = None,
+        eta_min: float = 1e-5,
+        decay_shape: str = "linear",
+        start_factor: float = 1e-3,
+        last_epoch: int = -1,
+    ) -> None:
+        if total_iters < 2:
+            raise ValueError("total_iters 必须大于 1")
+        if warmup_iters < 0 or warmup_iters >= total_iters:
+            raise ValueError("warmup_iters 必须位于 [0, total_iters) 之间")
+        resolved_stable_iters = (
+            total_iters if stable_iters is None else stable_iters
+        )
+        if not warmup_iters <= resolved_stable_iters <= total_iters:
+            raise ValueError("stable_iters 必须位于 [warmup_iters, total_iters] 之间")
+        if eta_min < 0.0:
+            raise ValueError("eta_min 不能为负")
+        if not 0.0 < start_factor <= 1.0:
+            raise ValueError("start_factor 必须位于 (0, 1] 之间")
+        if decay_shape not in ("linear", "cosine"):
+            raise ValueError("decay_shape 仅支持 linear 或 cosine")
+
+        self.total_iters = total_iters
+        self.warmup_iters = warmup_iters
+        self.stable_iters = resolved_stable_iters
+        self.eta_min = eta_min
+        self.decay_shape = decay_shape
+        self.start_factor = start_factor
+        super().__init__(optimizer, last_epoch=last_epoch)
+
+    def get_lr(self) -> list[float | torch.Tensor]:
+        step = self.last_epoch
+        if step < self.warmup_iters:
+            factor = self.start_factor + (
+                (1.0 - self.start_factor) * step / max(self.warmup_iters, 1)
+            )
+            return [base_lr * factor for base_lr in self.base_lrs]
+        if step < self.stable_iters:
+            return [base_lr for base_lr in self.base_lrs]
+        decay_iters = max(self.total_iters - self.stable_iters - 1, 1)
+        progress = min((step - self.stable_iters) / decay_iters, 1.0)
+        if self.decay_shape == "linear":
+            factor = 1.0 - progress
+        else:
+            factor = 0.5 * (1.0 + math.cos(math.pi * progress))
+        return [
+            self.eta_min + (base_lr - self.eta_min) * factor
+            for base_lr in self.base_lrs
+        ]
+
+    def fast_forward(self, step: int) -> None:
+        """把调度器直接定位到指定全局步数，供断点续训时跳过已训练步数。"""
+        if step < 0 or step > self.total_iters:
+            raise ValueError("step 必须位于 [0, total_iters] 之间")
+        self.last_epoch = step
+        values = self.get_lr()
+        for group, lr in zip(self.optimizer.param_groups, values, strict=True):
+            group["lr"] = lr
+        self._last_lr = [group["lr"] for group in self.optimizer.param_groups]
+
+
 class TrainEnv:
     """训练流程封装：持有模型、优化器、学习率调度器、数据与 TensorBoard 记录器。"""
 
@@ -541,6 +662,8 @@ class TrainEnv:
         self.writer: SummaryWriter | None = None
         self.train_data: list[torch.Tensor] | None = None
         self.val_data: list[torch.Tensor] | None = None
+        self.best_val: float | None = None
+        self.best_step: int | None = None
 
     def set_model(
         self,
@@ -556,6 +679,8 @@ class TrainEnv:
         self.model = cast(LLM_ModelBase, torch.load(model_path, weights_only=False))
         assert self.model is not None, "Model loading failed"
         self.model.to(self.device).train()
+        self.best_val = getattr(self.model, "best_val", None)
+        self.best_step = getattr(self.model, "best_step", None)
         CONSOLE.print(
             Text.assemble(
                 ("已加载模型  ", LABEL_STYLE),
@@ -574,13 +699,23 @@ class TrainEnv:
         self,
         learning_rate: float,
         warmup_iters: int,
-        cos_T_0: int,
-        cos_T_mult: int,
-        cos_eta_min: float,
+        cos_T_0: int | None = None,
+        cos_T_mult: int | None = None,
+        cos_eta_min: float | None = None,
+        cos_restart_warmup_iters: int = 0,
         precision: str = "fp32",
         fp16_init_scale: float = 1024.0,
+        total_steps: int | None = None,
+        stable_steps: int | None = None,
+        decay_eta_min: float = 1e-5,
+        decay_shape: str = "linear",
     ) -> tuple[torch.optim.Optimizer, LRScheduler]:
-        """设置优化器、学习率调度器与混合精度状态"""
+        """设置优化器、学习率调度器与混合精度状态。
+
+        WSD 模式（传 ``total_steps`` 时启用）：``WarmupStableDecayLR`` 负责
+        预热、稳定与衰减整段调度；``stable_steps`` 缺省为 ``total_steps``。
+        不传 ``total_steps`` 时保持原有 warmup + 余弦重启调度。
+        """
         assert self.model is not None, "Model is not set"
         if precision not in ("fp32", "bf16", "fp16"):
             raise ValueError(f"不支持的精度: {precision}")
@@ -601,6 +736,19 @@ class TrainEnv:
 
         self.optimizer = torch.optim.AdamW(self.model.parameters(), lr=learning_rate)
 
+        if total_steps is not None:
+            self.scheduler = WarmupStableDecayLR(
+                self.optimizer,
+                total_iters=total_steps,
+                warmup_iters=warmup_iters,
+                stable_iters=stable_steps,
+                eta_min=decay_eta_min,
+                decay_shape=decay_shape,
+            )
+            if self.model.iter_n > 0:
+                self.scheduler.fast_forward(self.model.iter_n)
+            return self.optimizer, self.scheduler
+
         # 预热学习率调度器
         warmup_scheduler = torch.optim.lr_scheduler.LinearLR(
             self.optimizer,
@@ -609,12 +757,13 @@ class TrainEnv:
             total_iters=warmup_iters,
         )
 
-        # 余弦退火学习率调度器
-        cos_scheduler = torch.optim.lr_scheduler.CosineAnnealingWarmRestarts(
+        # 余弦退火学习率调度器（每次重启后可选线性预热）
+        cos_scheduler = WarmupCosineAnnealingWarmRestarts(
             self.optimizer,
-            T_0=cos_T_0,
-            T_mult=cos_T_mult,
-            eta_min=cos_eta_min,
+            T_0=1024 * 16 if cos_T_0 is None else cos_T_0,
+            T_mult=2 if cos_T_mult is None else cos_T_mult,
+            eta_min=1e-7 if cos_eta_min is None else cos_eta_min,
+            restart_warmup_iters=cos_restart_warmup_iters,
         )
 
         # 顺序组合学习率调度器
@@ -713,6 +862,44 @@ class TrainEnv:
             soft_wrap=True,
         )
 
+    def save_best_model(self, save_dir: Path = Path("model")) -> None:
+        """保存当前验证集最优的模型（文件名不参与 latest checkpoint 匹配）。"""
+        assert self.model is not None, "没有可保存的模型"
+        save_dir.mkdir(parents=True, exist_ok=True)
+        model_path = save_dir / "model_best.pth"
+        torch.save(self.model, model_path)
+        CONSOLE.print(
+            Group(
+                Text(""),
+                Text.assemble(
+                    ("最优模型已保存  ", LABEL_STYLE),
+                    (str(model_path), ""),
+                    (f"  (step {self.model.iter_n})", NOTE_STYLE),
+                ),
+            ),
+            soft_wrap=True,
+        )
+
+    def _update_best_model(
+        self,
+        losses: dict[str, torch.Tensor],
+        save_dir: Path,
+        save: bool,
+    ) -> None:
+        """根据验证集 loss 追踪最优 checkpoint；刷新最优时立即落盘。"""
+        assert self.model is not None
+        if "val" not in losses:
+            return
+        val_loss = float(losses["val"])
+        if self.best_val is not None and val_loss >= self.best_val:
+            return
+        self.best_val = val_loss
+        self.best_step = self.model.iter_n
+        setattr(self.model, "best_val", val_loss)
+        setattr(self.model, "best_step", self.best_step)
+        if save:
+            self.save_best_model(save_dir=save_dir)
+
     def log_metrics(
         self,
         losses: dict[str, torch.Tensor],
@@ -727,6 +914,8 @@ class TrainEnv:
         self.writer.add_scalar("Learning Rate", self.scheduler.get_last_lr()[0], step)
         self.writer.add_scalar("Loss/train", losses["train"], step)
         self.writer.add_scalar("Loss/val", losses["val"], step)
+        if self.best_val is not None:
+            self.writer.add_scalar("Best/val", self.best_val, step)
 
         if train_metrics is None:
             train_metrics = getattr(self.model, "last_train_metrics", None)
@@ -1126,6 +1315,7 @@ class TrainEnv:
                     block_size_range=(1, max_data_len),
                 )
                 last_losses = losses
+                self._update_best_model(losses, save_dir, save_iters > 0)
                 self.print_training_status(
                     losses=losses,
                 )

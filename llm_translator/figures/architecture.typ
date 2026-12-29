@@ -4,7 +4,7 @@
 // 单页完整结构图：训练前向。主链自上而下为
 //   源编码 → 潜向量提取（含输出线性映射与 LayerNorm）→ z → stop_head / hazard_prefix
 //   → 人类解码器（含输出线性映射与 LayerNorm）→ 损失汇总；
-// 右下 EfficientPrior 为虚线辅助分支（键掩码、MSE 权重与停止目标均 detach）。
+// 右下 EfficientPrior 为虚线辅助分支（MSE 权重 detach）。
 // 可读性：节点主标签 >= 5.4pt，副标签/边标签 >= 5.0pt，图注 9pt；形状与符号写入图注。
 
 #let flow = (
@@ -29,14 +29,13 @@
     legend[
       #box(width: 0.21cm, height: 0.21cm, fill: rgb("#3d5568"), baseline: -0.02cm)#h(0.05cm)#box(width: 0.21cm, height: 0.21cm, fill: rgb("#eef1f4"), stroke: 0.28pt + rgb("#c3ccd6"), baseline: -0.02cm)#h(0.06cm)可见 / 屏蔽键
       #h(0.12cm)#box(maskgrid(kind: "causal", n: 4, c: 0.050, gap: 0.009))#h(0.05cm)因果掩码
-      #h(0.04cm)$+$#h(0.04cm)#box(maskgrid(kind: "soft-prefix", n: 4, c: 0.050, gap: 0.009))#h(0.05cm)soft_prefix 衰减权重
-      #h(0.08cm)$=>$#h(0.08cm)组合键掩码（先验块）
+      #h(0.10cm)#box(maskgrid(kind: "soft-prefix", n: 4, c: 0.050, gap: 0.009))#h(0.05cm)soft_prefix 概率权重
       #h(0.12cm)#text(fill: muted)[$dagger$] 权重绑定
     ]
     v(0.03cm)
     legend[
       #line-sample(flow-stroke, len: 0.44cm)#h(0.06cm)主数据流
-      #h(0.10cm)#line-sample(aux-stroke, len: 0.44cm)#h(0.06cm)detach / 停止目标
+      #h(0.10cm)      #line-sample(aux-stroke, len: 0.44cm)#h(0.06cm)detach 权重
       #h(0.10cm)#tensor-chip#h(0.04cm)张量
       #h(0.05cm)#op-chip#h(0.04cm)算子
       #h(0.10cm)形状 $(B, T, d)$：$B$ 批量，$T$ 源长，$L$ 潜长，$d$ 嵌入宽，$d_z$ 潜宽
@@ -121,21 +120,19 @@
       glabel(<glprior>, 12.35, 9.62, [EfficientPrior（辅助分支）], kind: "pri", size: 6.2pt),
       tensor(<pinputs>, 11.55, 10.60, 1.15, [inputs], shape: [$(B, L, d_z)$], note: [$["start"; z_(<t)]$], kind: "pri", size: 5.4pt, shape-size: 5.0pt, note-size: 5.0pt, h: 1.30),
       op(<pinorm>, 13.05, 10.60, 1.30, 1.15, [input_norm], sub: [$+ P_"pri"$], kind: "pri", title-size: 5.4pt, sub-size: 5.0pt),
-      ..stack-block(<pblk>, 15.15, 10.60, 1.95, 1.70, [Causal #linebreak() TransformerBlock], kind: "pri", count: 4, mask: "causal", cross-mask: "soft-prefix", badge: [blocks $times 4$], title-size: 5.8pt, badge-size: 5.1pt, stack-offset: 0.045),
+      ..stack-block(<pblk>, 15.15, 10.60, 1.95, 1.70, [Causal #linebreak() TransformerBlock], kind: "pri", count: 4, mask: "causal", badge: [blocks $times 4$], title-size: 5.8pt, badge-size: 5.1pt, stack-offset: 0.045),
       op(<pout>, 13.15, 12.47, 1.80, 0.95, [output], sub: [$->$ pred_z], kind: "pri", title-size: 5.6pt, sub-size: 5.0pt),
-      op(<pstop>, 15.40, 12.47, 1.80, 0.95, [stop_head], sub: [$->$ prior_stop_logits], kind: "pri", title-size: 5.4pt, sub-size: 5.0pt),
 
       edge(<pinputs.east>, <pinorm.west>, "->"),
       edge(<pinorm.east>, <pblk.west>, "->"),
       edge(<pblk.south>, p(15.15, 11.80), p(13.15, 11.80), <pout.north>, "->"),
-      edge(p(15.15, 11.80), p(15.40, 11.80), <pstop.north>, "->"),
 
       // ======================= soft_prefix 总线与分支 =======================
       edge(<sp.south>, p(10.60, 9.15)),
       dot(<dsp1>, 10.60, 9.15, d: 0.07),
-      // soft_prefix.detach() → EfficientPrior 键掩码
-      edge(p(10.60, 9.15), p(15.15, 9.15), <pblk.north>, "->", stroke: aux-stroke, crossing: true),
-      tag(<tweights>, 13.35, 9.15, [soft_prefix.detach() $= $ weights], size: 5.0pt),
+      // soft_prefix.detach() → prior_loss 加权 MSE 权重（沿右侧走廊）
+      edge(p(10.60, 9.15), p(16.92, 9.15), p(16.92, 15.35), <l4.east>, "->", stroke: aux-stroke),
+      tag(<tweights>, 13.65, 9.15, [soft_prefix.detach() $= $ weights], size: 5.0pt),
       // soft_prefix → 人类解码器 cross_key_mask 与损失项（沿左侧走廊下行）
       dot(<dcross>, 3.92, 9.15, d: 0.07),
       edge(p(3.92, 9.15), p(3.92, 10.77), "->"),
@@ -146,15 +143,11 @@
       tag(<tsoftlen>, 4.85, 14.30, [$"soft_len" = sum_t "soft_prefix"_t$], size: 5.0pt),
       tag(<tvalid>, 7.02, 14.62, box(stack(dir: ttb, spacing: 0.01cm, text(size: 5.0pt, weight: "bold", fill: ink)[soft_prefix], text(size: 5.0pt, fill: ink)[逐位置权重])), size: 5.0pt),
 
-      // stop_prob.detach() → prior_loss ④ 软停止目标（沿右侧走廊）
-      edge(<sprob.south>, p(14.30, 8.70), p(16.92, 8.70), p(16.92, 15.35), <l4.east>, "->", stroke: aux-stroke),
-      tag(<tstoptgt>, 15.45, 8.70, [stop_prob.detach()], size: 5.0pt),
-
       // ======================= 损失项 =======================
       lossrow(<l1>, 9.55, 13.95, 2.30, 0.95, 1, [token_loss], [masked CE (+EOS)]),
       lossrow(<l2>, 2.20, 15.35, 3.25, 0.95, 2, [length_loss], [$lambda dot "soft_len" \/ L_"max"$]),
       lossrow(<l3>, 6.35, 15.35, 3.20, 0.95, 3, [reg_loss], [z 的方差 / 协方差 / 均值]),
-      lossrow(<l4>, 13.70, 15.35, 3.70, 0.95, 4, [prior_loss], [加权 MSE(pred_z, z) $+$ stop BCE]),
+      lossrow(<l4>, 13.70, 15.35, 3.70, 0.95, 4, [prior_loss], [加权 MSE(pred_z, z)]),
       lossbox(<ltot>, 8.60, 17.20, 5.00, 0.90, [total_loss], sub: [① $+$ ② $+$ ③ $+$ ④], title-size: 5.9pt, sub-size: 5.1pt),
 
       // logits → token_loss ①
@@ -162,8 +155,6 @@
       // prior 输出 → prior_loss ④
       edge(<pout.south>, p(13.15, 14.875), "->"),
       tag(<tpredz>, 12.55, 13.80, [pred_z], size: 5.0pt),
-      edge(<pstop.south>, p(15.40, 14.875), "->"),
-      tag(<tplogits>, 14.32, 13.80, [prior_stop_logits], size: 5.0pt),
       // 四项损失 → total_loss（求和总线）
       edge(<l3.south>, p(6.35, 16.35)),
       edge(<l2.south>, p(2.20, 16.35)),
@@ -173,6 +164,6 @@
       edge(p(8.60, 16.35), p(8.60, 16.75), "->"),
     ))
   }, caption: [
-    `llm_translator` 训练前向的完整结构。源序列经 $4$ 层双向块编码后，由 $2$ 层潜向量提取解码块、同维线性映射 `latent_output_projection` 与 `latent_norm` 得到潜向量 $z$；`stop_head` 与 `hazard_prefix` 给出 `soft_prefix`、`stop_prob` 和 `soft_len`。$z$ 同时作为人类解码器（$2$ 层）的交叉注意力记忆，解码器输出经 `human_output_projection`、`human_norm` 与 `human_unembed` 得到 `logits` 并计算四项损失。右侧虚线框为辅助分支 `EfficientPrior`；紫色虚线表示 detach 路径，† 表示共享权重。$d = 64$，$d_z = 128$，$4$ 头。
+    `llm_translator` 训练前向的完整结构。源序列经 $4$ 层双向块编码后，由 $2$ 层潜向量提取解码块、同维线性映射 `latent_output_projection` 与 `latent_norm` 得到潜向量 $z$；`stop_head` 与 `hazard_prefix` 给出 `soft_prefix`、`stop_prob` 和 `soft_len`。先验注意力使用因果掩码，`soft_prefix` 仅作为加权 MSE 的逐位置权重；人类解码器交叉注意力使用 `soft_prefix` 概率权重。$z$ 同时作为人类解码器（$2$ 层）的交叉注意力记忆，解码器输出经 `human_output_projection`、`human_norm` 与 `human_unembed` 得到 `logits` 并计算四项损失。右侧虚线框为辅助分支 `EfficientPrior`；紫色虚线表示 detach 路径，† 表示共享权重。$d = 64$，$d_z = 128$，$4$ 头。
   ], supplement: [图])
 ]

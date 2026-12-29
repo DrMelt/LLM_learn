@@ -1,6 +1,7 @@
 from collections.abc import Sequence
 from typing import Literal, overload
 
+import numpy as np
 import torch
 
 from shared.device import DEVICE
@@ -108,6 +109,10 @@ def sample_batch_lengths(
         raise ValueError("min_length 必须位于 [1, max_length] 之间")
     if bucket_size <= 0:
         return torch.randint(min_length, max_length + 1, (batch_size,)).tolist()
+    if bucket_size == 1 and bucket is None:
+        # 单宽桶等价于批内所有样本取同一长度，避免 padding 与注意力掩码开销
+        length = int(torch.randint(min_length, max_length + 1, (1,)).item())
+        return [length] * batch_size
     bucket_count = (max_length + bucket_size - 1) // bucket_size
     if bucket is None:
         widths = torch.tensor(
@@ -187,27 +192,62 @@ def get_autoencode_batch(
         if any(length < 1 or length > block_size for length in sample_lengths):
             raise ValueError("lengths 必须位于 [1, block_size] 之间")
     width = max(sample_lengths)
-    x = torch.full((batch_size, width), pad_value, dtype=torch.long)
-    y = torch.full(
-        (batch_size, width + (1 if eos_id is not None else 0)),
-        pad_value,
-        dtype=torch.long,
-    )
+    y_width = width + (1 if eos_id is not None else 0)
     num_entries = len(data)
-    effective_lengths = torch.empty(batch_size, dtype=torch.long)
-    for i, length in enumerate(sample_lengths):
-        idx = int(torch.randint(num_entries, (1,)).item())
-        entry = data[idx]
-        effective = min(entry.size(0), length)
-        start = int(torch.randint(entry.size(0) - effective + 1, (1,)).item())
-        span = entry[start : start + effective]
+    if num_entries == 0:
+        raise ValueError("data 不能为空")
+    has_eos = eos_id is not None
+
+    # 向量化抽取条目与起点，避免逐样本调用 torch.randint(...).item()
+    entry_ids = torch.randint(num_entries, (batch_size,)).tolist()
+    effective_lengths = [0] * batch_size
+    max_starts = [0] * batch_size
+    for i, entry_id in enumerate(entry_ids):
+        entry_len = data[entry_id].size(0)
+        effective = min(entry_len, sample_lengths[i])
+        effective_lengths[i] = effective
+        max_starts[i] = entry_len - effective + 1
+    raw_starts = (
+        (
+            torch.rand(batch_size, dtype=torch.float64)
+            * torch.tensor(max_starts, dtype=torch.float64)
+        )
+        .to(torch.long)
+        .tolist()
+    )
+    starts = [
+        min(start, max_start - 1)
+        for start, max_start in zip(raw_starts, max_starts)
+    ]
+
+    x = np.full((batch_size, width), pad_value, dtype=np.int64)
+    y = np.full((batch_size, y_width), pad_value, dtype=np.int64)
+    for i, (entry_id, effective, start) in enumerate(
+        zip(entry_ids, effective_lengths, starts)
+    ):
+        entry = data[entry_id]
+        try:
+            span = entry.numpy()[start : start + effective]
+        except (RuntimeError, TypeError):
+            # 非 CPU / requires_grad / bfloat16 等张量无法直接转 numpy
+            span = (
+                entry.detach()
+                .to(device="cpu", dtype=torch.long)[start : start + effective]
+                .numpy()
+            )
         x[i, :effective] = span
         y[i, :effective] = span
-        if eos_id is not None:
+        if has_eos:
             y[i, effective] = eos_id
-        effective_lengths[i] = effective
-    valid_lengths = effective_lengths
+    x_tensor = torch.from_numpy(x)
+    y_tensor = torch.from_numpy(y)
+    valid_lengths = torch.tensor(effective_lengths, dtype=torch.long)
     has_padding = bool((valid_lengths < width).any())
     if return_padding:
-        return x.to(DEVICE), y.to(DEVICE), has_padding, valid_lengths.to(DEVICE)
-    return x.to(DEVICE), y.to(DEVICE)
+        return (
+            x_tensor.to(DEVICE),
+            y_tensor.to(DEVICE),
+            has_padding,
+            valid_lengths.to(DEVICE),
+        )
+    return x_tensor.to(DEVICE), y_tensor.to(DEVICE)

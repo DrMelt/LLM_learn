@@ -10,6 +10,91 @@ GRAD_CLIP_MAX_NORM: float = 30.0
 EVAL_SAMPLE_SEED: int = 0
 
 
+class _MetricAccumulator:
+    """把每步标量指标打包成设备端向量后累加，减少小算子与同步次数。"""
+
+    def __init__(self) -> None:
+        self.names: list[str] | None = None
+        self.totals: torch.Tensor | None = None
+
+    @staticmethod
+    def _pack(
+        metrics: dict[str, float | torch.Tensor],
+        device: torch.device,
+    ) -> tuple[list[str], torch.Tensor]:
+        names = list(metrics.keys())
+        parts: list[torch.Tensor] = []
+        for value in metrics.values():
+            if isinstance(value, torch.Tensor):
+                parts.append(
+                    value.detach()
+                    .to(device=device, dtype=torch.float64)
+                    .reshape(())
+                )
+            else:
+                parts.append(
+                    torch.tensor(float(value), dtype=torch.float64, device=device)
+                )
+        if not parts:
+            return names, torch.zeros(0, dtype=torch.float64, device=device)
+        return names, torch.stack(parts)
+
+    def add(
+        self,
+        metrics: dict[str, float | torch.Tensor],
+        device: torch.device,
+        weight: float = 1.0,
+    ) -> None:
+        names, values64 = self._pack(metrics, device)
+        if not names:
+            return
+        if weight != 1.0:
+            values64.mul_(weight)
+        if self.totals is None:
+            self.names = names
+            self.totals = values64
+            return
+        if self.totals.device != values64.device:
+            self.totals = self.totals.to(device=values64.device)
+        if self.names == names:
+            self.totals.add_(values64)
+            return
+        # 允许周期内动态指标键增删（例如正则项权重为 0 时被 pop），按名字合并。
+        old_names = self.names or []
+        merged_names = old_names + [name for name in names if name not in old_names]
+        merged = torch.zeros(
+            len(merged_names),
+            dtype=torch.float64,
+            device=values64.device,
+        )
+        old_index = {name: index for index, name in enumerate(old_names)}
+        new_index = {name: index for index, name in enumerate(merged_names)}
+        for name, index in old_index.items():
+            merged[new_index[name]] = self.totals[index]
+        for name, value in zip(names, values64):
+            merged[new_index[name]] = merged[new_index[name]] + value
+        self.names = merged_names
+        self.totals = merged
+
+    def finalize(self, scale: float = 1.0) -> dict[str, torch.Tensor]:
+        if self.names is None or self.totals is None:
+            return {}
+        values = self.totals
+        if scale != 1.0:
+            values = values * scale
+        values = values.to(torch.float32)
+        return {name: value for name, value in zip(self.names, values)}
+
+    def finalize_cpu(self, scale: float = 1.0) -> dict[str, torch.Tensor]:
+        if self.names is None or self.totals is None:
+            return {}
+        values = self.totals
+        if scale != 1.0:
+            values = values * scale
+        values = values.to(device="cpu", dtype=torch.float32)
+        return {name: value for name, value in zip(self.names, values)}
+
+
 class TranslatorTrainingMixin(LLM_ModelBase):
     """负责自编码训练、评估与长度价格更新，宿主模型提供前向与基础状态。"""
 
@@ -129,8 +214,12 @@ class TranslatorTrainingMixin(LLM_ModelBase):
         named_params: list[tuple[str, torch.nn.Parameter]],
         term_totals: dict[str, torch.Tensor],
     ) -> dict[str, float]:
-        """统计裁剪前的分项梯度范数、余弦/投影占比与分模块梯度范数。"""
+        """统计裁剪前的分项梯度范数、余弦/投影占比与分模块梯度范数。
+
+        所有标量先在设备端打包，再一次性传回 CPU，避免逐参数同步阻塞 GPU。
+        """
         metrics: dict[str, float] = {}
+        term_names = list(term_totals.keys())
         term_vectors = list(term_totals.values())
         if term_vectors:
             total = term_vectors[0]
@@ -138,33 +227,85 @@ class TranslatorTrainingMixin(LLM_ModelBase):
                 total = total + vector
         else:
             total = torch.zeros(0)
-        total_sq = float(total.dot(total))
-        total_norm = max(total_sq, 0.0) ** 0.5
-        for term_name, vector in term_totals.items():
-            stem = term_name.removesuffix("_loss")
-            norm = float(vector.norm())
-            dot = float(vector.dot(total))
-            metrics[f"grad_{stem}_norm"] = norm
-            metrics[f"grad_{stem}_cos"] = dot / max(norm * total_norm, 1e-12)
-            metrics[f"grad_{stem}_share"] = dot / max(total_sq, 1e-12)
+        total_sq_tensor = total.dot(total)
+        term_norm_tensors = [vector.norm() for vector in term_vectors]
+        term_dot_tensors = [vector.dot(total) for vector in term_vectors]
 
-        group_sq: dict[str, float] = {}
-        for name, param in named_params:
-            if param.grad is None:
-                continue
-            group = self._grad_group_name(name)
-            group_sq[group] = group_sq.get(group, 0.0) + float(
-                param.grad.detach().pow(2).sum()
-            )
-        for group in (
+        groups = (
             "human",
             "encoder",
             "latent_decoder",
             "decoder",
             "latent",
             "prior",
-        ):
-            metrics[f"grad_group_{group}_norm"] = group_sq.get(group, 0.0) ** 0.5
+        )
+        group_grads: dict[str, list[torch.Tensor]] = {group: [] for group in groups}
+        for name, param in named_params:
+            if param.grad is None:
+                continue
+            group = self._grad_group_name(name)
+            group_grads.setdefault(group, []).append(param.grad.detach())
+        group_tensors: list[torch.Tensor] = []
+        group_names: list[str] = []
+        for group, grads in group_grads.items():
+            if not grads:
+                continue
+            try:
+                norms = torch._foreach_norm(grads, 2)
+                group_sq_tensor = (
+                    torch.stack(norms).to(torch.float64).square().sum()
+                )
+            except (AttributeError, RuntimeError, TypeError):
+                group_sq_tensor = sum(
+                    grad.to(torch.float64).square().sum() for grad in grads
+                )
+            group_tensors.append(group_sq_tensor)
+            group_names.append(group)
+
+        device = (
+            total.device
+            if total.numel()
+            else (
+                group_tensors[0].device
+                if group_tensors
+                else torch.device("cpu")
+            )
+        )
+        scalars = [
+            total_sq_tensor.to(device=device, dtype=torch.float64),
+            *(
+                tensor.to(device=device, dtype=torch.float64)
+                for tensor in term_norm_tensors
+            ),
+            *(
+                tensor.to(device=device, dtype=torch.float64)
+                for tensor in term_dot_tensors
+            ),
+            *(
+                tensor.to(device=device, dtype=torch.float64)
+                for tensor in group_tensors
+            ),
+        ]
+        values = torch.stack(scalars).to(device="cpu").tolist()
+        total_sq = max(values[0], 0.0)
+        total_norm = total_sq**0.5
+        count = len(term_names)
+        for index, term_name in enumerate(term_names):
+            stem = term_name.removesuffix("_loss")
+            norm = values[1 + index]
+            dot = values[1 + count + index]
+            metrics[f"grad_{stem}_norm"] = norm
+            metrics[f"grad_{stem}_cos"] = dot / max(norm * total_norm, 1e-12)
+            metrics[f"grad_{stem}_share"] = dot / max(total_sq, 1e-12)
+        group_offset = 1 + 2 * count
+        group_sq = {
+            group: values[group_offset + index]
+            for index, group in enumerate(group_names)
+        }
+        for group in groups:
+            metrics[f"grad_group_{group}_norm"] = max(
+                group_sq.get(group, 0.0), 0.0
+            ) ** 0.5
         return metrics
 
     @torch.no_grad()
@@ -235,8 +376,8 @@ class TranslatorTrainingMixin(LLM_ModelBase):
                 )
         data = {"train": train_data, "val": val_data}
         for split in ["train", "val"]:
-            weighted_losses = torch.zeros(eval_iters, dtype=torch.float64)
-            metric_totals: dict[str, torch.Tensor] = {}
+            weighted_loss: torch.Tensor | None = None
+            metric_acc = _MetricAccumulator()
             for k in range(eval_iters):
                 with torch.random.fork_rng(devices=[]):
                     torch.default_generator.manual_seed(seeds[k])
@@ -249,25 +390,23 @@ class TranslatorTrainingMixin(LLM_ModelBase):
                         eos_id=self.eos_id,
                         lengths=batch_lengths[k],
                     )
-                _, loss = self(X, Y, has_padding=has_padding)
+                _, loss = self(X, Y, has_padding=has_padding, right_padding=True)
                 assert loss is not None
                 weight = weights[k]
-                weighted_losses[k] = loss.item() * weight
-                for name, value in self.last_loss_metrics.items():
-                    if isinstance(value, torch.Tensor):
-                        metric = value.detach().double()
-                    else:
-                        metric = torch.tensor(
-                            value, dtype=torch.float64, device=loss.device
-                        )
-                    if name not in metric_totals:
-                        metric_totals[name] = torch.zeros(
-                            (), dtype=torch.float64, device=loss.device
-                        )
-                    metric_totals[name] = metric_totals[name] + metric * weight
-            out[split] = (weighted_losses.sum() / weight_sum).to(torch.float32)
-            for name, total in metric_totals.items():
-                out[f"{split}/{name}"] = (total / weight_sum).to(torch.float32)
+                term = loss.detach().to(torch.float64) * weight
+                weighted_loss = term if weighted_loss is None else weighted_loss + term
+                metric_acc.add(
+                    self.last_loss_metrics,
+                    loss.device,
+                    weight=weight,
+                )
+            if weighted_loss is None:
+                weighted_loss = torch.zeros((), dtype=torch.float64)
+            out[split] = (weighted_loss / weight_sum).to(
+                device="cpu", dtype=torch.float32
+            )
+            for name, total in metric_acc.finalize_cpu(scale=1.0 / weight_sum).items():
+                out[f"{split}/{name}"] = total
         self.train()
         return out
 
@@ -300,7 +439,7 @@ class TranslatorTrainingMixin(LLM_ModelBase):
             (self.iter_n + 1) % self.grad_log_interval == 0
         )
         term_grad_totals: dict[str, torch.Tensor] = {}
-        metric_totals: dict[str, torch.Tensor] = {}
+        metric_acc = _MetricAccumulator()
         for _ in range(accum_steps):
             max_content_len = min(max_data_len - 1, self.max_data_len - 1)
             lengths = sample_batch_lengths(
@@ -319,20 +458,17 @@ class TranslatorTrainingMixin(LLM_ModelBase):
                 lengths=lengths,
             )
             with self._autocast_context(xb.device):
-                _, loss = self(xb, yb, has_padding=has_padding)
+                _, loss = self(
+                    xb,
+                    yb,
+                    has_padding=has_padding,
+                    right_padding=True,
+                )
             assert loss is not None
-            for name, value in self.last_loss_metrics.items():
-                if isinstance(value, torch.Tensor):
-                    metric = value.detach().double()
-                else:
-                    metric = torch.tensor(
-                        value, dtype=torch.float64, device=loss.device
-                    )
-                if name not in metric_totals:
-                    metric_totals[name] = torch.zeros(
-                        (), dtype=torch.float64, device=loss.device
-                    )
-                metric_totals[name] = metric_totals[name] + metric
+            metric_acc.add(
+                self.last_loss_metrics,
+                loss.device,
+            )
             if collect_grads:
                 # 必须在 backward 释放计算图前逐项求梯度；FP16 下与主损失
                 # 使用相同缩放系数，避免小梯度在反传过程中下溢
@@ -357,11 +493,14 @@ class TranslatorTrainingMixin(LLM_ModelBase):
             if collect_grads
             else {}
         )
-        pre_clip_norm = float(
-            torch.nn.utils.clip_grad_norm_(
-                self.parameters(), max_norm=GRAD_CLIP_MAX_NORM
-            )
+        clip_norm = torch.nn.utils.clip_grad_norm_(
+            self.parameters(), max_norm=GRAD_CLIP_MAX_NORM
         )
+        # fp32 训练无需把梯度范数同步回 CPU；仅在 FP16 检查或梯度诊断时取值
+        if scaler is not None or collect_grads:
+            pre_clip_norm = float(clip_norm)
+        else:
+            pre_clip_norm = math.nan
         step_skipped = scaler is not None and not math.isfinite(pre_clip_norm)
         if collect_grads:
             grad_metrics["grad_norm_pre_clip"] = pre_clip_norm
@@ -383,9 +522,6 @@ class TranslatorTrainingMixin(LLM_ModelBase):
             optimizer.step()
         if not step_skipped:
             scheduler.step()
-        assert metric_totals
-        self.last_train_metrics = {
-            name: (total / accum_steps).to(torch.float32)
-            for name, total in metric_totals.items()
-        }
+        self.last_train_metrics = metric_acc.finalize(scale=1.0 / accum_steps)
+        assert self.last_train_metrics
         self.iter_n += 1

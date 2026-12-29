@@ -16,12 +16,12 @@ def mask_bias(
         raise ValueError("strength 不能为负")
     if mask.dtype != torch.bool:
         prob = mask.to(torch.float32).clamp(0.0, 1.0)
-        scaled = torch.log(prob.clamp_min(1e-8)) * strength
-        bias = torch.where(
-            prob > 0,
-            scaled.clamp_min(neg),
-            torch.full_like(prob, neg),
-        )
+        # 与旧实现（prob > 0 的 where）保持一致：NaN 也按无效位置硬屏蔽
+        hard = ~(prob > 0)
+        bias = torch.log(prob.clamp_min(1e-8))
+        bias.mul_(strength)
+        bias.clamp_min_(neg)
+        bias.masked_fill_(hard, neg)
         return bias.unsqueeze(1).unsqueeze(1)
     bias = torch.zeros(mask.shape, dtype=torch.float32, device=mask.device)
     bias.masked_fill_(~mask, neg)
