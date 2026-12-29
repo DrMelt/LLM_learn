@@ -5,9 +5,12 @@ from torch import nn
 
 from shared import module
 
+LOGVAR_MIN: float = -8.0
+LOGVAR_MAX: float = 2.0
+
 
 class EfficientPrior(nn.Module):
-    """高效向量序列的连续先验：输入 z，预测下一个 z。"""
+    """高效向量序列的连续高斯先验：输入 z，预测下一位置的均值与对数方差。"""
 
     def __init__(
         self,
@@ -50,11 +53,14 @@ class EfficientPrior(nn.Module):
             ]
         )
         self.output: nn.Linear = nn.Linear(n_embd, n_embd, bias=False)
+        self.logvar_output: nn.Linear = nn.Linear(n_embd, n_embd, bias=True)
 
         self.apply(self._init_weights)
         nn.init.normal_(self.start_embedding, mean=0.0, std=0.02)
         # 残差块堆叠会放大隐藏状态尺度，缩小输出初始权重避免初始 MSE 过大
         nn.init.normal_(self.output.weight, mean=0.0, std=0.01)
+        nn.init.normal_(self.logvar_output.weight, mean=0.0, std=0.01)
+        nn.init.constant_(self.logvar_output.bias, -3.0)
 
     def _init_weights(self, module: nn.Module) -> None:
         if isinstance(module, nn.Linear):
@@ -75,11 +81,12 @@ class EfficientPrior(nn.Module):
         self._modules.pop("stop_head", None)
         self._parameters.pop("stop_head", None)
 
-    def forward(self, z: torch.Tensor) -> torch.Tensor:
-        """输入前缀 z 预测下一向量。
+    def forward(self, z: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        """输入前缀 z 预测下一位置的均值与对数方差。
 
         在条件存活语义下，位置 ``t`` 的查询看到的前缀位置均已存活，权重均为 1，
-        因此先验注意力只使用因果掩码。
+        因此先验注意力只使用因果掩码。返回 ``(mu, logvar)``，其中
+        ``logvar`` 已裁剪到 ``[LOGVAR_MIN, LOGVAR_MAX]``。
         """
         B, L, _ = z.shape
         if L > self.max_latent_len:
@@ -91,7 +98,9 @@ class EfficientPrior(nn.Module):
         x = self.input_norm(inputs) + self.position_embedding(positions).unsqueeze(0)
         for block in self.blocks:
             x = block(x)
-        return self.output(x)
+        mu = self.output(x)
+        logvar = self.logvar_output(x).clamp(LOGVAR_MIN, LOGVAR_MAX)
+        return mu, logvar
 
     @torch.no_grad()
     def generate(
@@ -99,10 +108,11 @@ class EfficientPrior(nn.Module):
         batch_size: int = 1,
         max_latent_len: int | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        """从先验生成固定长度的高效向量序列与全有效 mask。
+        """从先验自回归采样固定长度的高效向量序列与全有效 mask。
 
-        使用 KV cache 增量解码，每步只计算新位置，生成 ``limit`` 个向量；
-        先验不预测停止位置，有效长度由 ``max_latent_len`` 决定。
+        使用 KV cache 增量解码，每步只计算新位置并采样
+        ``z_t = mu_t + exp(0.5 * logvar_t) * eps``；先验不预测停止位置，
+        有效长度由 ``max_latent_len`` 决定。
         """
         limit = self.max_latent_len if max_latent_len is None else max_latent_len
         limit = min(limit, self.max_latent_len)
@@ -120,9 +130,12 @@ class EfficientPrior(nn.Module):
             x = self.input_norm(token) + pos_embs[t].view(1, 1, -1)
             for index, block in enumerate(blocks):
                 x, layer_kvs[index] = block.forward_step(x, layer_kvs[index])
-            pred = self.output(x[:, 0])
-            generated.append(pred)
-            token = pred.view(batch_size, 1, -1)
+            hidden = x[:, 0]
+            mu = self.output(hidden)
+            logvar = self.logvar_output(hidden).clamp(LOGVAR_MIN, LOGVAR_MAX)
+            z = mu + torch.exp(0.5 * logvar) * torch.randn_like(mu)
+            generated.append(z)
+            token = z.view(batch_size, 1, -1)
 
         z = torch.stack(generated, dim=1)
         valid_mask = torch.ones((batch_size, limit), dtype=torch.bool, device=device)

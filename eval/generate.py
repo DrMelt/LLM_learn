@@ -59,6 +59,7 @@ def main() -> None:
         or not hasattr(model, "latent_dim")
         or not hasattr(model, "latent_decoder_blocks")
         or not hasattr(model, "latent_output_projection")
+        or not hasattr(model, "latent_logvar_projection")
         or not hasattr(model, "human_output_projection")
         or not hasattr(model, "human_norm")
         or not hasattr(model, "head_dim")

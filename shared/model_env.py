@@ -47,8 +47,11 @@ LOSS_SECTIONS: tuple[tuple[str, tuple[str, ...]], ...] = (
     (
         "prior_loss",
         (
+            "prior_kl",
+            "prior_kl_loss",
             "prior_mse",
-            "prior_mse_loss",
+            "latent_std",
+            "latent_logvar",
         ),
     ),
 )

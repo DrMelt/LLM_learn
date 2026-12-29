@@ -435,7 +435,7 @@ def _print_launch_info(args: argparse.Namespace, train_env: model_env.TrainEnv) 
                     "weights",
                     (
                         f"eos={model.eos_weight}  "
-                        f"prior_mse={model.prior_mse_weight}"
+                        f"prior_kl={model.prior_kl_weight}"
                     ),
                 ),
                 (
@@ -565,7 +565,7 @@ def train() -> None:
             variance_target=0.5,
             eos_weight=1.0,
             prior_n_layer=4,
-            prior_mse_weight=0.1,
+            prior_kl_weight=0.1,
             prob_mask_strength=args.prob_mask_strength,
         )
         train_env.set_model(model)
@@ -577,8 +577,11 @@ def train() -> None:
             or not hasattr(train_env.model, "num_q_heads")
             or not hasattr(train_env.model, "num_kv_heads")
             or not hasattr(train_env.model, "latent_output_projection")
+            or not hasattr(train_env.model, "latent_logvar_projection")
             or not hasattr(train_env.model, "human_output_projection")
             or not hasattr(train_env.model, "human_norm")
+            or not hasattr(train_env.model, "prior")
+            or not hasattr(train_env.model.prior, "logvar_output")
         ):
             raise RuntimeError("checkpoint 与当前结构不兼容，请重新训练")
     assert train_env.model is not None

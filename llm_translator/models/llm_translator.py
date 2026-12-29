@@ -8,15 +8,19 @@ from shared.data import CharacterMapper
 
 from ..decoder import decode_autoregressive
 from ..training import TranslatorTrainingMixin, compute_losses
-from .prior import EfficientPrior
+from .prior import LOGVAR_MAX, LOGVAR_MIN, EfficientPrior
 from .regularizer import EfficientVectorRegularizer
 
 
 class LLMTranslatorModel(TranslatorTrainingMixin):
-    """连续向量自编码器，联合训练高效向量先验。
+    """变分自编码器（VAE），联合训练高效向量序列的高斯先验。
 
     人类语言侧（嵌入、源编码器、人类解码器）使用 ``n_embd`` 维度；
     高效向量与潜向量提取解码器使用 ``latent_dim`` 维度，两侧之间不做维度投影。
+    潜向量提取解码器输出经 ``latent_output_projection`` 与 ``latent_norm``
+    得到后验均值 ``mu``，再由 ``latent_logvar_projection`` 得到后验对数方差
+    ``logvar``；训练时以重参数化 ``z = mu + exp(0.5 * logvar) * eps`` 采样，
+    评估时使用确定性均值 ``mu``。
     两侧解码器末尾各接一个同维线性映射（``latent_output_projection`` 与
     ``human_output_projection``），再分别经 ``latent_norm`` 与 ``human_norm``
     归一化得到最终向量。
@@ -47,7 +51,7 @@ class LLMTranslatorModel(TranslatorTrainingMixin):
         variance_target: float = 0.5,
         eos_weight: float = 1.0,
         prior_n_layer: int = 4,
-        prior_mse_weight: float = 0.1,
+        prior_kl_weight: float = 0.1,
         prob_mask_strength: float = 1.0,
         latent_head_dim: int | None = None,
     ):
@@ -74,7 +78,7 @@ class LLMTranslatorModel(TranslatorTrainingMixin):
             length_price=length_price,
             eos_weight=eos_weight,
             prior_n_layer=prior_n_layer,
-            prior_mse_weight=prior_mse_weight,
+            prior_kl_weight=prior_kl_weight,
         )
         if prob_mask_strength < 0.0:
             raise ValueError("prob_mask_strength 不能为负")
@@ -91,7 +95,7 @@ class LLMTranslatorModel(TranslatorTrainingMixin):
         self.length_price: float = length_price
         self.prob_mask_strength: float = prob_mask_strength
         self.eos_weight: float = eos_weight
-        self.prior_mse_weight: float = prior_mse_weight
+        self.prior_kl_weight: float = prior_kl_weight
         self.pad_id: int = vocab_map.stoi[vocab_map.pad_token]
         self.eos_id: int = vocab_map.stoi[vocab_map.eos_token]
         self.last_loss_metrics: dict[str, float | torch.Tensor] = {}
@@ -110,6 +114,9 @@ class LLMTranslatorModel(TranslatorTrainingMixin):
             latent_dim, latent_dim, bias=False
         )
         self.latent_norm: nn.LayerNorm = nn.LayerNorm(latent_dim)
+        self.latent_logvar_projection: nn.Linear = nn.Linear(
+            latent_dim, latent_dim, bias=True
+        )
         self.stop_head: nn.Linear = nn.Linear(latent_dim, 1)
         self.human_output_projection: nn.Linear = nn.Linear(
             n_embd, n_embd, bias=False
@@ -172,6 +179,9 @@ class LLMTranslatorModel(TranslatorTrainingMixin):
         # 初始停止概率很低，使 soft_prefix 接近 1、高效前缀接近全长，
         # 再由重建 CE 与长度价格决定收缩
         nn.init.constant_(self.stop_head.bias, -5.0)
+        # 初始后验方差较小，避免重参数化噪声淹没初始潜向量信号
+        nn.init.normal_(self.latent_logvar_projection.weight, mean=0.0, std=0.01)
+        nn.init.constant_(self.latent_logvar_projection.bias, -3.0)
         self.prior: EfficientPrior = EfficientPrior(
             n_embd=latent_dim,
             num_q_heads=num_q_heads,
@@ -196,7 +206,7 @@ class LLMTranslatorModel(TranslatorTrainingMixin):
         length_price: float,
         eos_weight: float,
         prior_n_layer: int,
-        prior_mse_weight: float,
+        prior_kl_weight: float,
     ) -> None:
         if num_q_heads < 1 or num_kv_heads < 1 or head_dim < 1 or latent_head_dim < 1:
             raise ValueError(
@@ -212,8 +222,8 @@ class LLMTranslatorModel(TranslatorTrainingMixin):
             raise ValueError("length_price 不能为负")
         if prior_n_layer < 1:
             raise ValueError("prior_n_layer 必须大于 0")
-        if prior_mse_weight < 0.0 or eos_weight < 0.0:
-            raise ValueError("prior 与 EOS 损失权重不能为负")
+        if prior_kl_weight < 0.0 or eos_weight < 0.0:
+            raise ValueError("prior KL 与 EOS 损失权重不能为负")
 
     def _init_weights(self, module: nn.Module) -> None:
         if isinstance(module, nn.Linear):
@@ -268,18 +278,22 @@ class LLMTranslatorModel(TranslatorTrainingMixin):
         torch.Tensor,
         torch.Tensor,
         torch.Tensor,
+        torch.Tensor,
     ]:
-        """源编码 → 潜查询提取高效向量，并返回停止相关量。
+        """源编码 → 潜查询提取后验参数，并返回停止相关量。
 
         ``has_padding=False`` 时输入不含 PAD，跳过源掩码以走 SDPA 无掩码快速路径；
         ``has_padding=True`` 时源布尔掩码一次构造并在编码器与潜解码器交叉注意力中复用。
         潜查询直接取 ``efficient_position``（``latent_dim``），由工作在
         ``latent_dim`` 的潜向量提取解码器对 ``memory_x`` 做交叉注意力，再经同维
-        线性映射 ``latent_output_projection`` 与 ``latent_norm`` 得到 ``z``。
-        返回的 ``z`` 直接作为人类解码器交叉注意力的记忆。
-        高效向量的保留概率不采样、不按阈值硬截断：
-        ``soft_prefix`` 作为概率掩码直接传入注意力块，由注意力内部转为加性
-        ``log`` 偏置；返回的 ``soft_prefix`` 同时供人类解码器交叉注意力使用。
+        线性映射 ``latent_output_projection`` 与 ``latent_norm`` 得到后验均值
+        ``mu``，并由 ``latent_logvar_projection`` 得到裁剪后的后验对数方差
+        ``logvar``。返回 ``(mu, logvar, soft_prefix, valid_hard, soft_len,
+        stop_prob)``；训练前向会对 ``(mu, logvar)`` 重参数化采样 ``z`` 作为
+        人类解码器交叉注意力的记忆，评估时直接使用 ``mu``。
+        ``stop_head`` 读取确定性均值 ``mu``；高效向量的保留概率不采样、不按阈值
+        硬截断：``soft_prefix`` 作为概率掩码直接传入注意力块，由注意力内部转为
+        加性 ``log`` 偏置；返回的 ``soft_prefix`` 同时供人类解码器交叉注意力使用。
         """
         B, T = idx.shape
         if T > self.max_data_len:
@@ -307,16 +321,24 @@ class LLMTranslatorModel(TranslatorTrainingMixin):
             self_key_mask=None,
             cross_attn_mask=source_attn_mask,
         )
-        z = self.latent_norm(self.latent_output_projection(latent_hidden))
-        # 停止头输出 stop-after hazard：读取 z_t 后决定是否继续保留 z_{t+1}；
+        mu = self.latent_norm(self.latent_output_projection(latent_hidden))
+        logvar = self.latent_logvar_projection(latent_hidden).clamp(
+            LOGVAR_MIN, LOGVAR_MAX
+        )
+        # 停止头输出 stop-after hazard：读取 mu_t 后决定是否继续保留 z_{t+1}；
         # soft_prefix 直接作为软注意力权重参与前向，梯度从 CE 与长度项回传
-        stop_logits = self.stop_head(z).squeeze(-1)
+        stop_logits = self.stop_head(mu).squeeze(-1)
         soft_prefix, _log_prefix, soft_len, stop_prob = module.hazard_prefix(
             stop_logits
         )
         # 仅用于正则化与评估统计的确定性前缀，不参与前向注意力门控
         valid_hard = soft_prefix > self.stop_threshold
-        return z, soft_prefix, valid_hard, soft_len, stop_prob
+        return mu, logvar, soft_prefix, valid_hard, soft_len, stop_prob
+
+    @staticmethod
+    def _reparameterize(mu: torch.Tensor, logvar: torch.Tensor) -> torch.Tensor:
+        """重参数化采样 ``z = mu + exp(0.5 * logvar) * eps``。"""
+        return mu + torch.exp(0.5 * logvar) * torch.randn_like(mu)
 
     def _human_queries(self, prefix_tokens: torch.Tensor) -> torch.Tensor:
         B = prefix_tokens.shape[0]
@@ -412,11 +434,17 @@ class LLMTranslatorModel(TranslatorTrainingMixin):
         has_padding: bool = True,
         right_padding: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
-        z, cross_mask, valid_hard, soft_len, stop_prob = self._efficient_source(
-            idx, has_padding
+        mu, logvar, cross_mask, valid_hard, soft_len, stop_prob = (
+            self._efficient_source(idx, has_padding)
         )
         if targets is not None and targets.shape[1] > self.max_data_len:
             raise ValueError("目标长度超过 max_data_len")
+        # 训练时从后验重参数化采样 z 喂给解码器与先验；评估/无目标时用确定性均值
+        z = (
+            self._reparameterize(mu, logvar)
+            if targets is not None and self.training
+            else mu
+        )
         target_ids = idx if targets is None else targets
         strength = self._effective_prob_mask_strength()
         cross_attn_mask = module.key_mask_to_attn_mask(cross_mask, strength)
@@ -439,6 +467,8 @@ class LLMTranslatorModel(TranslatorTrainingMixin):
             valid_hard=valid_hard,
             soft_len=soft_len,
             z=z,
+            mu=mu,
+            logvar=logvar,
             regularizer=self.regularizer,
             prior=self.prior,
             pad_id=self.pad_id,
@@ -446,7 +476,7 @@ class LLMTranslatorModel(TranslatorTrainingMixin):
             eos_weight=self.eos_weight,
             max_latent_len=self.max_latent_len,
             length_price=self._effective_length_price(),
-            prior_mse_weight=self.prior_mse_weight,
+            prior_kl_weight=self.prior_kl_weight,
             mask_strength=strength,
             input_len=input_len,
         )
@@ -455,10 +485,12 @@ class LLMTranslatorModel(TranslatorTrainingMixin):
     @torch.no_grad()
     def encode_efficient(
         self, idx: torch.Tensor, has_padding: bool = True
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        """返回高效向量、停止概率与有效位置 mask，供评估使用。"""
-        z, _, valid_hard, _, stop_prob = self._efficient_source(idx, has_padding)
-        return z, stop_prob, valid_hard
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        """返回后验均值、对数方差、停止概率与有效位置 mask，供评估与缓存使用。"""
+        mu, logvar, _, valid_hard, _, stop_prob = self._efficient_source(
+            idx, has_padding
+        )
+        return mu, logvar, stop_prob, valid_hard
 
     def _decode_generated(
         self,
@@ -569,10 +601,12 @@ class LLMTranslatorModel(TranslatorTrainingMixin):
         right_padding: bool = False,
     ) -> tuple[torch.Tensor, float, float]:
         """评估用一次前向返回 logits 与 EOS 指标，避免重复编码。"""
-        z, cross_mask, _, _, _ = self._efficient_source(idx, has_padding)
+        mu, _logvar, cross_mask, _, _, _ = self._efficient_source(
+            idx, has_padding
+        )
         strength = self._effective_prob_mask_strength()
         logits = self._human_outputs(
-            z,
+            mu,
             targets[:, :-1],
             has_padding,
             cross_attn_mask=module.key_mask_to_attn_mask(cross_mask, strength),
@@ -598,12 +632,12 @@ class LLMTranslatorModel(TranslatorTrainingMixin):
     ) -> torch.Tensor:
         max_content_len = self.max_data_len - 1
         idx = idx[:, -max_content_len:]
-        z, cross_mask, _, _, _ = self._efficient_source(idx)
+        mu, _logvar, cross_mask, _, _, _ = self._efficient_source(idx)
         T = idx.shape[1]
         steps = T + 1 if max_new_tokens is None else max_new_tokens
         steps = min(steps, self.max_data_len)
         return self._decode_generated(
-            z,
+            mu,
             steps=steps,
             temperature=temperature,
             cross_key_mask=cross_mask,

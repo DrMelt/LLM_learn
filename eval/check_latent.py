@@ -50,6 +50,7 @@ def main() -> None:
         or not hasattr(model, "latent_dim")
         or not hasattr(model, "latent_decoder_blocks")
         or not hasattr(model, "latent_output_projection")
+        or not hasattr(model, "latent_logvar_projection")
         or not hasattr(model, "human_output_projection")
         or not hasattr(model, "human_norm")
         or not hasattr(model, "head_dim")
@@ -78,9 +79,11 @@ def main() -> None:
     )
 
     with torch.no_grad():
-        z, stop_prob, valid_hard = model.encode_efficient(x, has_padding=has_padding)
+        mu, logvar, stop_prob, valid_hard = model.encode_efficient(
+            x, has_padding=has_padding
+        )
         soft_prefix = torch.cumprod(1.0 - stop_prob, dim=1)
-        std, corr, mean_sq, norm, cov = weighted_latent_stats(z, soft_prefix)
+        std, corr, mean_sq, norm, cov = weighted_latent_stats(mu, soft_prefix)
         eigenvalues = torch.linalg.eigvalsh(cov).clamp_min(0)
         effective_dim = (eigenvalues.sum() ** 2) / (eigenvalues**2).sum().clamp_min(
             1e-12
@@ -93,6 +96,17 @@ def main() -> None:
         weighted_len = soft_prefix.sum(dim=1).mean()
         valid_ratio = valid_hard.to(torch.float32).mean(dim=0)
         soft_ratio = soft_prefix.mean(dim=0)
+        weights = soft_prefix.detach().clamp_min(0.0)
+        weight_sum = weights.sum().clamp_min(1e-6)
+        posterior_std = torch.exp(0.5 * logvar)
+        posterior_logvar_mean = float(
+            (logvar * weights.unsqueeze(-1)).sum()
+            / (weight_sum * logvar.shape[-1])
+        )
+        posterior_std_mean = float(
+            (posterior_std * weights.unsqueeze(-1)).sum()
+            / (weight_sum * posterior_std.shape[-1])
+        )
 
     print(
         f"数据: {args.split}, 条目 {len(data)}, 上下文长度 {block_size}, "
@@ -101,6 +115,10 @@ def main() -> None:
     print(
         f"词表: {len(mapper.chars)}, 语言嵌入维度: {model.n_embd}, "
         f"潜向量维度: {model.latent_dim}, 最大高效长度: {model.max_latent_len}"
+    )
+    print(
+        f"后验 logvar 均值: {posterior_logvar_mean:.4f}, "
+        f"后验标准差均值: {posterior_std_mean:.4f}"
     )
     print(
         f"有效长度: 均值 {float(lengths.mean()):.2f}, "
