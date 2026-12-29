@@ -1,29 +1,15 @@
-#import "@preview/fletcher:0.5.8": diagram, edge
 #import "style.typ": *
 
-// 单页完整结构图：训练前向。主链自上而下为
-//   源编码 → 潜向量提取（含输出线性映射、LayerNorm 与 logvar 投影）→ 后验
-//   (mu, logvar) → 重参数化采样 z（训练）/ mu（评估）→ stop_head / hazard_prefix
-//   → 人类解码器（含输出线性映射与 LayerNorm）→ 损失汇总；
-// 右下 EfficientPrior 输入前缀 z（训练时重参数化采样），输出高斯先验，KL 权重 detach。
-// 可读性：节点主标签 >= 5.4pt，副标签/边标签 >= 5.0pt，图注 9pt；形状与符号写入图注。
-
-#let flow = (
-  edge-corner-radius: 3pt,
-  edge-stroke: flow-stroke,
-  mark-scale: 68%,
-  label-size: 5.4pt,
-  label-wrapper: elabel,
-)
+#let sub-band-gap = 2.45cm
 
 #figure-page(width: 18cm, margin: (x: 0.3cm, y: 0.25cm))[
   #figure({
     legend[
-      #chip("enc", [BidirectionalAttentionBlock]) #h(0.14cm)
-      #chip("dec", [DecoderBlock]) #h(0.14cm)
-      #chip("tok", [human_embedding / human_unembed]) #h(0.14cm)
-      #chip("lat", [z / soft_prefix]) #h(0.14cm)
-      #chip("pri", [EfficientPrior]) #h(0.14cm)
+      #chip("enc", [BidirectionalAttentionBlock]) #h(0.12cm)
+      #chip("dec", [DecoderBlock]) #h(0.12cm)
+      #chip("tok", [human_embedding / human_unembed]) #h(0.12cm)
+      #chip("lat", [z / soft_prefix]) #h(0.12cm)
+      #chip("pri", [EfficientPrior]) #h(0.12cm)
       #chip("loss", [损失])
     ]
     v(0.03cm)
@@ -36,141 +22,231 @@
     v(0.03cm)
     legend[
       #line-sample(flow-stroke, len: 0.44cm)#h(0.06cm)主数据流
-      #h(0.10cm)      #line-sample(aux-stroke, len: 0.44cm)#h(0.06cm)detach 权重
+      #h(0.10cm)#line-sample(aux-stroke, len: 0.44cm)#h(0.06cm)detach 权重
       #h(0.10cm)#tensor-chip#h(0.04cm)张量
       #h(0.05cm)#op-chip#h(0.04cm)算子
       #h(0.10cm)形状 $(B, T, d)$：$B$ 批量，$T$ 源长，$L$ 潜长，$d$ 嵌入宽，$d_z$ 潜宽
     ]
     v(0.10cm)
-    align(center, diagram(
-      ..flow,
 
-      // ======================= 分组底框 =======================
-      frame(<fstop>, 11.55, 6.25, 8.00, 4.30, kind: "lat"),
-      frame(<fprior>, 13.75, 11.30, 5.90, 3.85, kind: "pri", dashed: true),
+    align(center, flow-diagram(() => {
+      // ============ 顶层：源编码 + 潜后验 q(z|x) ============
+      let top = (
+        tensor(<x>, (0.35cm, 0cm), [$x$], shape: [$(B, T)$], kind: "data", size: 6.2pt, shape-size: 4.9pt, min-h: 0.70cm),
+        op(<embed>, right-of(<x>, gap: 0.26cm), [human\_embedding †], sub: [$V -> d$], kind: "tok", title-size: 5.4pt, sub-size: 4.9pt, min-h: 0.70cm),
+        plus(<add>, right-of(<embed>, gap: 0.24cm), d: 0.42cm),
+        ..stack-block(<enc>, right-of(<add>, gap: 0.28cm), [Bidirectional #linebreak() AttentionBlock], kind: "enc", count: 4, mask: "key", badge: [encoder $times 4$], title-size: 5.5pt, badge-size: 4.8pt, min-h: 0.98cm),
+        ..stack-block(<ext>, right-of(<enc>, gap: 1.10cm), [DecoderBlock], kind: "dec", count: 2, mask: "causal", cross-mask: "key", badge: [latent decoder $times 2$], title-size: 5.5pt, badge-size: 4.8pt, min-h: 0.98cm),
+        op(<lout>, right-of(<ext>, gap: 0.36cm), [latent\_output\_ #linebreak() projection], sub: [$d_z -> d_z$], kind: "lat", title-size: 5.1pt, sub-size: 4.9pt, min-h: 0.74cm),
+        op(<lnorm>, right-of(<lout>, gap: 0.22cm), [latent\_norm], sub: [LayerNorm], kind: "lat", title-size: 5.2pt, sub-size: 4.9pt, min-h: 0.74cm),
+        tensor(<mu>, right-of(<lnorm>, gap: 0.22cm), [$mu$], shape: [$(B, L, d_z)$], kind: "lat", size: 6.3pt, shape-size: 4.9pt, min-h: 0.66cm),
+        tensor(<z>, right-of(<mu>, gap: 0.26cm), [$z$], shape: [$(B, L, d_z)$], note: [训练采样 / 评估 $mu$], kind: "lat", size: 6.3pt, shape-size: 5.0pt, note-size: 4.5pt, min-h: 0.86cm),
+        op(<hspos>, above(<embed>, gap: 0.26cm), [human\_source\_position], sub: [Embedding $T -> d$], kind: "tok", title-size: 5.1pt, sub-size: 4.8pt, min-h: 0.62cm),
+        op(<effpos>, above(<ext>, gap: 0.36cm), [efficient\_position], sub: [Embedding $L -> d_z$], kind: "lat", title-size: 5.2pt, sub-size: 4.8pt, min-h: 0.62cm),
+        op(<lvar>, below(<lout>, gap: 0.52cm, align: "west"), [latent\_logvar\_ #linebreak() projection], sub: [$d_z -> d_z$], kind: "lat", title-size: 4.8pt, sub-size: 4.9pt, min-h: 0.62cm),
+        bounds("top-band", (<x>, <embed>, <add>, <enc>, <ext>, <lout>, <lnorm>, <mu>, <z>, <hspos>, <effpos>, <lvar>)),
+      )
+      let top-edges = (
+        edge(<hspos.south>, <embed.north>, "->"),
+        edge(<x.east>, <embed.west>, "->"),
+        edge(<embed.east>, <add.west>, "->"),
+        edge(<add.east>, <enc.west>, "->"),
+        edge(<enc.east>, <ext.west>, "->", label: tlabel([memory\_x], shape: [$(B, T, d)$], name-size: 4.4pt, shape-size: 4.3pt), label-pos: 0.5, label-side: left),
+        edge(<effpos.south>, <ext.north>, "->", label: [latent\_queries], label-pos: 0.45, label-side: right),
+        edge(<ext.east>, <lout.west>, "->"),
+        edge(<lout.east>, <lnorm.west>, "->"),
+        edge(<lnorm.east>, <mu.west>, "->"),
+        edge(<mu.east>, <z.west>, "->"),
+        edge(
+          <ext.south>,
+          (anchor-of(<ext>, "south"), "|-", anchor-of(<lvar>, "center")),
+          <lvar.west>,
+          "->",
+          label: [latent\_hidden],
+          label-pos: (1, 50%),
+          label-side: right,
+        ),
+        edge(
+          <lvar.east>,
+          (anchor-of(<z>, "center"), "|-", anchor-of(<lvar>, "east")),
+          <z.south>,
+          "->",
+        ),
+      )
 
-      // ======================= 顶行：源编码与潜向量提取 =======================
-      op(<hspos>, 2.65, 0.42, 2.55, 0.74, [human_source_position], sub: [Embedding $T -> d$], kind: "tok", title-size: 5.3pt, sub-size: 5.0pt),
-      op(<effpos>, 9.05, 0.42, 2.15, 0.74, [efficient_position], sub: [Embedding $L -> d_z$], kind: "lat", title-size: 5.5pt, sub-size: 5.0pt),
-      tensor(<x>, 0.80, 2.05, 0.95, [$x$], shape: [$(B, T)$], kind: "data", size: 6.3pt, shape-size: 5.2pt, h: 0.95),
-      op(<embed>, 2.72, 2.05, 2.30, 1.20, [human_embedding †], sub: [$V -> d$], kind: "tok", title-size: 5.5pt, sub-size: 5.0pt),
-      plus(<add>, 4.12, 2.05, d: 0.44),
-      ..stack-block(<enc>, 5.65, 2.05, 2.30, 1.64, [Bidirectional #linebreak() AttentionBlock], kind: "enc", count: 4, mask: "key", badge: [encoder $times 4$], title-size: 5.7pt, badge-size: 5.0pt, stack-offset: 0.05),
-      ..stack-block(<ext>, 9.05, 2.05, 2.15, 1.74, [DecoderBlock], kind: "dec", count: 2, mask: "causal", cross-mask: "key", badge: [latent decoder $times 2$], title-size: 5.6pt, badge-size: 4.9pt, stack-offset: 0.05),
-      op(<loutproj>, 11.35, 2.05, 1.55, 1.15, [latent\_output\_ #linebreak() projection], sub: [$d_z -> d_z$], kind: "lat", title-size: 5.2pt, sub-size: 5.0pt),
-      op(<lnorm>, 13.05, 2.05, 1.30, 1.15, [latent_norm], sub: [LayerNorm], kind: "lat", title-size: 5.3pt, sub-size: 5.0pt),
-      tensor(<mu>, 14.95, 2.05, 1.20, [$mu$], shape: [$(B, L, d_z)$], kind: "lat", size: 6.4pt, shape-size: 5.0pt, h: 1.02),
-      op(<lvar>, 14.95, 3.60, 1.55, 0.82, [latent\_logvar\_ #linebreak() projection], sub: [$d_z -> d_z$], kind: "lat", title-size: 4.9pt, sub-size: 5.0pt),
-      tensor(<z>, 17.00, 2.05, 1.30, [$z$], shape: [$(B, L, d_z)$], note: [训练采样 / 评估 $mu$], kind: "lat", size: 6.4pt, shape-size: 5.1pt, note-size: 4.7pt, h: 1.18),
+      // ============ 第二层：停止头与 hazard_prefix ============
+      let hazard-nodes = (
+        op(<shead>, below-clearing(<lvar>, <mu>, side: "center", gap: 1.35cm), [stop\_head], sub: [$(d_z -> 1)$], kind: "lat", title-size: 5.6pt, sub-size: 4.9pt, min-h: 0.62cm),
+        op(<haz>, right-of(<shead>, gap: 0.46cm), [hazard\_prefix], sub: [$"soft_prefix" = exp("cumsum"(log sigma(-x)))$ #linebreak() $"stop_prob" = "shift"(sigma(x))$], shape: [$(B, L)$], kind: "lat", title-size: 5.5pt, sub-size: 4.8pt, shape-size: 4.8pt, min-h: 0.86cm),
+        tensor(<sp>, below(<shead>, gap: 0.64cm, align: "center"), [soft\_prefix], shape: [$(B, L)$], kind: "lat", size: 5.6pt, shape-size: 4.8pt, min-h: 0.62cm),
+        tensor(<sprob>, below(<haz>, gap: 0.64cm, align: "center"), [stop\_prob], shape: [$(B, L)$], kind: "lat", size: 5.6pt, shape-size: 4.8pt, min-h: 0.62cm),
+        ..group-frame("hazard-panel", (<shead>, <haz>, <sp>, <sprob>), title: [停止头与 hazard\_prefix（log 空间）], title-ref: <haz>, kind: "lat", title-align: "west", title-size: 5.2pt, inset: 0.085cm),
+      )
+      let fork-y = lane-below(<haz>, offset: 0.22cm)
+      let fork = (anchor-of(<haz>, "center"), "|-", fork-y)
+      let sp-on-fork = (anchor-of(<sp>, "center"), "|-", fork-y)
+      let sprob-on-fork = (anchor-of(<sprob>, "center"), "|-", fork-y)
+      let hazard-edges = (
+        edge(<mu.south>, <shead.north>, "->", label: [$mu$], label-pos: 0.5, label-side: right),
+        edge(<shead.east>, <haz.west>, "->"),
+        dot("jhaz", fork, d: 0.07cm),
+        edge(<haz.south>, fork),
+        edge(fork, sp-on-fork),
+        edge(sp-on-fork, <sp.north>, "->"),
+        edge(fork, sprob-on-fork),
+        edge(sprob-on-fork, <sprob.north>, "->"),
+      )
 
-      edge(<hspos.south>, <embed.north>, "->"),
-      edge(<x.east>, <embed.west>, "->"),
-      edge(<embed.east>, <add.west>, "->"),
-      edge(<add.east>, <enc.west>, "->"),
-      edge(<enc.east>, <ext.west>, "->", label: tlabel([memory_x], shape: [$(B, T, d)$], name-size: 5.0pt, shape-size: 4.9pt), label-pos: 0.5),
-      edge(<effpos.south>, <ext.north>, "->"),
-      tag(<tlatq>, 9.05, 0.985, [latent_queries], size: 5.0pt),
-      edge(<ext.east>, <loutproj.west>, "->"),
-      edge(<loutproj.east>, <lnorm.west>, "->"),
-      edge(<lnorm.east>, <mu.west>, "->"),
-      edge(<ext.south>, p(9.05, 3.00), p(13.40, 3.00), p(13.40, 3.60), <lvar.west>, "->"),
-      edge(<lvar.east>, p(15.95, 3.60), p(15.95, 2.72), p(17.00, 2.72), <z.south>, "->"),
-      edge(<mu.east>, <z.west>, "->"),
-      tag(<tlatent>, 11.90, 3.00, [latent_hidden], size: 5.0pt),
+      // ============ 第三层左：人类解码器 ============
+      let dec-row = (
+        op(<queries>, below-clearing(<sp>, <x>, side: "west", gap: sub-band-gap), [queries], sub: [start\_embedding #linebreak() $+ P_0$ #linebreak() embed(prefix) #linebreak() $+ P_(1..T)$], shape: [$(B, T+1, d)$], kind: "tok", title-size: 5.6pt, sub-size: 4.6pt, shape-size: 4.6pt, min-h: 1.16cm),
+        ..stack-block(<dec>, right-of(<queries>, gap: 0.34cm), [DecoderBlock], kind: "dec", count: 2, mask: "causal-key", cross-mask: "soft-prefix", badge: [decoder $times 2$], title-size: 5.4pt, badge-size: 4.7pt, min-h: 1.0cm),
+        op(<kvproj>, above(<dec>, gap: 0.62cm, align: "west"), [KV Proj（每块）], sub: [$d_z -> 2d times 2$], kind: "dec", title-size: 4.9pt, sub-size: 4.8pt, min-h: 0.56cm),
+        op(<hout>, right-of(<dec>, gap: 0.56cm), [human\_output\_ #linebreak() projection], sub: [$d -> d$], kind: "tok", title-size: 5.0pt, sub-size: 4.9pt, min-h: 0.74cm),
+        op(<hnorm>, right-of(<hout>, gap: 0.22cm), [human\_norm], sub: [LayerNorm], kind: "tok", title-size: 5.0pt, sub-size: 4.8pt, min-h: 0.74cm),
+        op(<unembed>, right-of(<hnorm>, gap: 0.22cm), [human\_unembed †], sub: [$d -> V$], kind: "tok", title-size: 5.0pt, sub-size: 4.9pt, min-h: 0.74cm),
+        tensor(<logits>, right-of(<unembed>, gap: 0.24cm), [logits], shape: [$(B, T+1, V)$], kind: "data", size: 5.8pt, shape-size: 4.7pt, min-h: 0.72cm),
+        bounds("human-band", (<queries>, <kvproj>, <dec>, <hout>, <hnorm>, <unembed>, <logits>)),
+      )
+      let human-edges = (
+        edge(<kvproj.south>, <dec.north>, "->", label: tlabel([$K, V$], shape: [$(B, M, d_q)$], name-size: 4.5pt, shape-size: 4.4pt), label-pos: 0.5, label-side: right),
+        edge(<queries.east>, <dec.west>, "->"),
+        edge(<dec.east>, <hout.west>, "->"),
+        edge(<hout.east>, <hnorm.west>, "->"),
+        edge(<hnorm.east>, <unembed.west>, "->"),
+        edge(<unembed.east>, <logits.west>, "->"),
+      )
 
-      // ======================= z 总线 =======================
-      dot(<jz>, 17.85, 2.05, d: 0.09),
-      edge(<z.east>, <jz>),
-      edge(<jz>, p(17.85, 3.30), p(2.95, 3.30)),
-      dot(<jzkv>, 2.95, 8.85, d: 0.085),
-      edge(p(2.95, 3.30), p(2.95, 8.85)),
-      // z → stop_head：从 x=7.00 下行后进入 stop_head 左侧
-      dot(<jzs>, 7.00, 3.42, d: 0.085),
-      edge(p(7.00, 3.30), p(7.00, 5.45), <shead.west>, "->"),
-      // z → EfficientPrior inputs：在 y=8.70 右折，从 inputs 顶部进入
-      dot(<jzpr>, 2.95, 8.70, d: 0.075),
-      edge(p(2.95, 8.70), p(11.20, 8.70), p(11.20, 9.95), "->", crossing: true),
-      tag(<tzprior>, 8.00, 8.70, [$z$], size: 5.0pt),
+      // ============ 第三层右：EfficientPrior（辅助分支） ============
+      let prior-nodes = (
+        tensor(<pinputs>, right-of(<logits>, gap: 1.05cm), [inputs], shape: [$(B, L, d_z)$], note: [$["start"; z_(<t)]$], kind: "pri", size: 5.3pt, shape-size: 4.9pt, note-size: 4.8pt, min-h: 0.86cm),
+        op(<pinorm>, right-of(<pinputs>, gap: 0.24cm), [input\_norm], sub: [$+ P_"pri"$], kind: "pri", title-size: 5.2pt, sub-size: 4.9pt, min-h: 0.70cm),
+        ..stack-block(<pblk>, right-of(<pinorm>, gap: 0.26cm), [Causal #linebreak() TransformerBlock], kind: "pri", count: 4, mask: "causal", badge: [blocks $times 4$], title-size: 5.5pt, badge-size: 4.8pt, min-h: 0.98cm),
+        op(<pout>, below(<pblk>, gap: 0.44cm, align: "west"), [output / #text(size: 5.3pt)[logvar]], sub: [$-> mu_phi, "logvar"_phi$], kind: "pri", title-size: 5.3pt, sub-size: 4.9pt, min-h: 0.68cm),
+        ..group-frame("prior-panel", (<pinputs>, <pinorm>, <pblk>, <pout>), title: [EfficientPrior（辅助分支）], kind: "pri", dashed: true, title-align: "west", title-ref: <pblk>, title-size: 5.2pt, title-gap: 0.24cm, inset: 0.085cm),
+      )
+      let pblk-lane = lane-below(<pblk>, offset: 0.18cm)
+      let prior-edges = (
+        edge(<pinputs.east>, <pinorm.west>, "->"),
+        edge(<pinorm.east>, <pblk.west>, "->"),
+        edge(
+          <pblk.south>,
+          (anchor-of(<pblk>, "south"), "|-", pblk-lane),
+          (anchor-of(<pout>, "center"), "|-", pblk-lane),
+          <pout.north>,
+          "->",
+        ),
+      )
 
-      // ======================= 右上：stop_head / hazard_prefix =======================
-      glabel(<glstop>, 11.55, 4.42, [停止头与 hazard_prefix（log 空间）], kind: "lat", size: 6.2pt),
-      op(<shead>, 8.80, 5.45, 1.75, 1.05, [stop_head], sub: [$(d_z -> 1)$], kind: "lat", title-size: 5.8pt, sub-size: 5.1pt),
-      op(<hazard>, 12.60, 5.45, 4.85, 1.55, [hazard_prefix], sub: [$"soft_prefix" = exp("cumsum"(log sigma(-x)))$ #linebreak() $"stop_prob" = "shift"(sigma(x))$], shape: [$(B, L)$], kind: "lat", title-size: 6.0pt, sub-size: 5.0pt, shape-size: 5.0pt),
-      tensor(<sp>, 10.60, 7.30, 1.95, [soft_prefix], shape: [$(B, L)$], kind: "lat", size: 5.9pt, shape-size: 5.0pt, h: 1.00),
-      tensor(<sprob>, 14.30, 7.30, 1.75, [stop_prob], shape: [$(B, L)$], kind: "lat", size: 5.9pt, shape-size: 5.0pt, h: 1.00),
 
-      edge(<shead.east>, <hazard.west>, "->"),
-      dot(<jhaz>, 12.60, 6.55, d: 0.085),
-      edge(<hazard.south>, <jhaz>),
-      edge(<jhaz>, p(10.60, 6.55), <sp.north>, "->"),
-      edge(<jhaz>, p(14.30, 6.55), <sprob.north>, "->"),
+      // ============ 第四层：损失项（四列按页宽均分，整体居中） ============
+      // 先以一个居中的占位节点作为 band 中心，再由其向左右展开四个损失项
+      let loss-nodes = (
+        lossrow(<l1>, below-clearing(<pout>, <logits>, side: "center", gap: 1.10cm), 1, [token\_loss], [masked CE (+EOS)], title-size: 5.3pt, desc-size: 4.8pt, min-h: 0.72cm),
+        lossrow(<l4>, right-of(<l1>, gap: 0.60cm), 4, [prior\_loss], [加权 KL$(q || p)$], title-size: 5.3pt, desc-size: 4.8pt, min-h: 0.72cm),
+        lossrow(<l3>, left-of(<l1>, gap: 0.60cm), 3, [reg\_loss], [z 的方差 / 协方差 / 均值], title-size: 5.3pt, desc-size: 4.8pt, min-h: 0.72cm),
+        lossrow(<l2>, left-of(<l3>, gap: 0.60cm), 2, [length\_loss], [$lambda dot "soft_len" \/ L_"max"$], title-size: 5.3pt, desc-size: 4.8pt, min-h: 0.72cm),
+      )
+      let loss-bounds = bounds("loss-row", (<l2>, <l3>, <l1>, <l4>))
+      let total-node = lossbox(<ltot>, below-point(point-between(<l2>, <l4>), gap: 0.86cm), [total\_loss], sub: [① $+$ ② $+$ ③ $+$ ④], title-size: 5.6pt, sub-size: 4.9pt, min-w: 3.2cm, min-h: 0.68cm)
+      let losses = loss-nodes + (loss-bounds, total-node)
 
-      // ======================= 左下：KV Proj 与人类解码器 =======================
-      op(<kvproj>, 2.95, 9.85, 1.65, 0.86, [KV Proj（每块）], sub: [$d_z -> 2d times 2$], kind: "dec", title-size: 5.0pt, sub-size: 5.0pt),
-      ..stack-block(<dec>, 3.15, 11.72, 1.75, 1.90, [DecoderBlock], kind: "dec", count: 2, mask: "causal-key", cross-mask: "soft-prefix", badge: [decoder $times 2$], title-size: 5.4pt, badge-size: 4.9pt, stack-offset: 0.05),
-      op(<houtproj>, 4.95, 11.72, 1.72, 1.25, [human\_output\_ #linebreak() projection], sub: [$d -> d$], kind: "tok", title-size: 5.0pt, sub-size: 5.0pt),
-      op(<hnorm>, 6.58, 11.72, 1.32, 1.15, [human_norm], sub: [LayerNorm], kind: "tok", title-size: 5.0pt, sub-size: 4.8pt),
-      op(<unembed>, 8.35, 11.72, 2.00, 1.25, [human_unembed †], sub: [$d -> V$], kind: "tok", title-size: 5.0pt, sub-size: 5.0pt),
-      tensor(<logits>, 10.05, 11.72, 1.20, [logits], shape: [$(B, T+1, V)$], kind: "data", size: 5.9pt, shape-size: 4.8pt, h: 1.20),
-      op(<queries>, 1.15, 11.72, 1.55, 1.70, [queries], sub: [start_embedding #linebreak() $+ P_0$ #linebreak() embed(prefix) #linebreak() $+ P_(1..T)$], shape: [$(B, T+1, d)$], kind: "tok", title-size: 5.8pt, sub-size: 4.9pt, shape-size: 4.8pt),
+      // ============ 总线：z 总线（顶部走廊 → 人/先验间走廊 → z-lane） ============
+      let rail-z = at-anchor(<z>, side: "east", dx: 0.30cm)
+      let upper-lane = lane-below(<lvar>, offset: 0.30cm)
+      let corridor-x = at-anchor(<logits>, side: "east", dx: 0.30cm)
+      let z-lane = lane-above(<kvproj>, offset: 0.26cm)
+      let jz1 = (rail-z, "|-", anchor-of(<z>, "east"))
+      let jz2 = (rail-z, "|-", upper-lane)
+      let jz3 = (corridor-x, "|-", upper-lane)
+      let jz4 = (corridor-x, "|-", z-lane)
+      let jkv = (anchor-of(<kvproj>, "center"), "|-", z-lane)
+      let feed-turn = (corridor-x, "|-", anchor-of(<pinputs>, "center"))
+      let z-edges = (
+        dot("jz1", jz1, d: 0.075cm),
+        dot("jz2", jz2, d: 0.075cm),
+        dot("jz3", jz3, d: 0.075cm),
+        dot("jz4", jz4, d: 0.075cm),
+        edge(<z.east>, jz1),
+        edge(jz1, jz2),
+        edge(jz2, jz3, label: [$z$], label-pos: 0.5, label-side: right),
+        edge(jz3, jz4),
+        edge(jz4, jkv),
+        edge(jkv, <kvproj.north>, "->"),
+        edge(jz4, feed-turn),
+        edge(feed-turn, <pinputs.west>, "->"),
+      )
 
-      edge(<jzkv>, <kvproj.north>, "->"),
-      edge(<kvproj.south>, p(2.95, 10.58), p(3.15, 10.58), <dec.north>, "->"),
-      tag(<tkv>, 4.35, 10.58, [$K, V$], size: 5.0pt),
-      edge(<queries.east>, <dec.west>, "->"),
-      edge(<dec.east>, <houtproj.west>, "->"),
-      edge(<houtproj.east>, <hnorm.west>, "->"),
-      edge(<hnorm.east>, <unembed.west>, "->"),
-      edge(<unembed.east>, <logits.west>, "->"),
+      // ============ 总线：soft_prefix 三条去向 ============
+      let sp-out = anchor-of(<sp>, "south")
+      let fan-lane = lane-below(<sprob>, offset: 0.42cm)
+      let sp-drop = (sp-out, "|-", fan-lane)
 
-      // ======================= 右下：EfficientPrior（虚线辅助分支） =======================
-      glabel(<glprior>, 12.35, 9.62, [EfficientPrior（辅助分支）], kind: "pri", size: 6.2pt),
-      tensor(<pinputs>, 11.55, 10.60, 1.15, [inputs], shape: [$(B, L, d_z)$], note: [$["start"; z_(<t)]$], kind: "pri", size: 5.4pt, shape-size: 5.0pt, note-size: 5.0pt, h: 1.30),
-      op(<pinorm>, 13.05, 10.60, 1.30, 1.15, [input_norm], sub: [$+ P_"pri"$], kind: "pri", title-size: 5.4pt, sub-size: 5.0pt),
-      ..stack-block(<pblk>, 15.15, 10.60, 1.95, 1.70, [Causal #linebreak() TransformerBlock], kind: "pri", count: 4, mask: "causal", badge: [blocks $times 4$], title-size: 5.8pt, badge-size: 5.1pt, stack-offset: 0.045),
-      op(<pout>, 13.15, 12.47, 1.80, 0.95, [output / #text(size: 5.6pt)[logvar]], sub: [$-> mu_phi, "logvar"_phi$], kind: "pri", title-size: 5.6pt, sub-size: 5.0pt),
+      // (1) cross_key_mask → 人类解码器东北角（在 fan-lane 上向西，经 mask-lane 折入）
+      let mask-drop-x = at-anchor(<dec>, side: "east", dx: 0.21cm)
+      let mask-target = at-anchor(<dec>, side: "east", dy: 0.30cm)
+      let mask-x = (mask-drop-x, "|-", fan-lane)
+      let mask-low = (mask-drop-x, "|-", mask-target)
+      // (2) 左外侧走廊 → 损失 ② ③
+      let left-rail = at-anchor(<queries>, side: "west", dx: -0.22cm)
+      let loss-lane = lane-above(<l2>, offset: 0.30cm)
+      let left-fan = (left-rail, "|-", fan-lane)
+      let left-down = (left-rail, "|-", loss-lane)
+      let l2-x = (anchor-of(<l2>, "center"), "|-", loss-lane)
+      let l3-x = (anchor-of(<l3>, "center"), "|-", loss-lane)
+      // (3) detach 权重 → 右外侧走廊 → prior_loss ④
+      let right-rail = at-anchor(<pblk>, side: "east", dx: 0.62cm)
+      let right-fan = (right-rail, "|-", fan-lane)
+      let det-down = (right-rail, "|-", anchor-of(<l4>, "east"))
+      let soft-edges = (
+        dot("jsp", sp-drop, d: 0.07cm),
+        edge(<sp.south>, sp-drop),
+        // cross_key_mask（fan-lane 西行到 dec 东侧上方，再下行折入）
+        edge(sp-drop, mask-x, label: [cross\_key\_mask $=$ soft\_prefix], label-pos: 0.42, label-side: right),
+        edge(mask-x, mask-low),
+        edge(mask-low, mask-target, "->"),
+        // soft_len → ②③（左外走廊，标注放在竖直段）
+        edge(sp-drop, left-fan, label: [$"soft_len" = sum_t "soft_prefix"_t$], label-pos: 0.90, label-side: right),
+        edge(left-fan, left-down),
+        edge(left-down, l3-x, label: [soft\_prefix #linebreak() 逐位置权重], label-pos: 0.16, label-side: right),
+        edge(l3-x, l2-x),
+        edge(l3-x, <l3.north>, "->"),
+        edge(l2-x, <l2.north>, "->"),
+        // detach → ④（右侧虚线辅助流）
+        edge(sp-drop, right-fan, stroke: aux-stroke, label: [soft\_prefix.detach() $=$ weights], label-pos: 0.50, label-side: right),
+        edge(right-fan, det-down, stroke: aux-stroke),
+        edge(det-down, anchor-of(<l4>, "east"), "->", stroke: aux-stroke),
+      )
 
-      edge(<pinputs.east>, <pinorm.west>, "->"),
-      edge(<pinorm.east>, <pblk.west>, "->"),
-      edge(<pblk.south>, p(15.15, 11.80), p(13.15, 11.80), <pout.north>, "->"),
+      // logits → token_loss；pout → prior_loss ④（经 loss 上方通道绕到 ④ 顶部）
+      let pout-lane = lane-below(<pout>, offset: 0.46cm)
+      let l4-on-lane = (anchor-of(<l4>, "center"), "|-", pout-lane)
+      let loss-edges = (
+        edge(<logits.south>, <l1.north>, "->"),
+        edge(<pout.south>, pout-lane),
+        edge(pout-lane, l4-on-lane, label: [$mu_phi, "logvar"_phi$], label-pos: 0.5, label-side: right),
+        edge(l4-on-lane, <l4.north>, "->"),
+      )
 
-      // ======================= soft_prefix 总线与分支 =======================
-      edge(<sp.south>, p(10.60, 9.15)),
-      dot(<dsp1>, 10.60, 9.15, d: 0.07),
-      // soft_prefix.detach() → prior_loss 加权 MSE 权重（沿右侧走廊）
-      edge(p(10.60, 9.15), p(16.92, 9.15), p(16.92, 15.35), <l4.east>, "->", stroke: aux-stroke),
-      tag(<tweights>, 13.65, 9.15, [soft_prefix.detach() $= $ weights], size: 5.0pt),
-      // soft_prefix → 人类解码器 cross_key_mask 与损失项（沿左侧走廊下行）
-      dot(<dcross>, 3.92, 9.15, d: 0.07),
-      edge(p(3.92, 9.15), p(3.92, 10.77), "->"),
-      tag(<tcross>, 6.50, 9.15, [cross_key_mask $=$ soft_prefix], size: 5.0pt),
-      edge(p(10.60, 9.15), p(0.15, 9.15), p(0.15, 14.30), p(8.10, 14.30), p(8.10, 15.35), <l3.east>, "->"),
-      dot(<dsp2>, 2.20, 14.30, d: 0.07),
-      edge(p(2.20, 14.30), <l2.north>, "->"),
-      tag(<tsoftlen>, 4.85, 14.30, [$"soft_len" = sum_t "soft_prefix"_t$], size: 5.0pt),
-      tag(<tvalid>, 7.02, 14.62, box(stack(dir: ttb, spacing: 0.01cm, text(size: 5.0pt, weight: "bold", fill: ink)[soft_prefix], text(size: 5.0pt, fill: ink)[逐位置权重])), size: 5.0pt),
+      // 四项损失 → total_loss
+      let sum-lane = lane-below(<l2>, offset: 0.28cm)
+      let s2 = (anchor-of(<l2>, "center"), "|-", sum-lane)
+      let s3 = (anchor-of(<l3>, "center"), "|-", sum-lane)
+      let s1 = (anchor-of(<l1>, "center"), "|-", sum-lane)
+      let s4 = (anchor-of(<l4>, "center"), "|-", sum-lane)
+      let st = (anchor-of(<ltot>, "center"), "|-", sum-lane)
+      let sum-edges = (
+        edge(<l2.south>, s2),
+        edge(<l3.south>, s3),
+        edge(<l1.south>, s1),
+        edge(<l4.south>, s4),
+        edge(s2, s4),
+        edge(st, <ltot.north>, "->"),
+      )
 
-      // ======================= 损失项 =======================
-      lossrow(<l1>, 9.55, 13.95, 2.30, 0.95, 1, [token_loss], [masked CE (+EOS)]),
-      lossrow(<l2>, 2.20, 15.35, 3.25, 0.95, 2, [length_loss], [$lambda dot "soft_len" \/ L_"max"$]),
-      lossrow(<l3>, 6.35, 15.35, 3.20, 0.95, 3, [reg_loss], [z 的方差 / 协方差 / 均值]),
-      lossrow(<l4>, 13.70, 15.35, 3.70, 0.95, 4, [prior_loss], [加权 KL$(q || p)$]),
-      lossbox(<ltot>, 8.60, 17.20, 5.00, 0.90, [total_loss], sub: [① $+$ ② $+$ ③ $+$ ④], title-size: 5.9pt, sub-size: 5.1pt),
-
-      // logits → token_loss ①
-      edge(<logits.south>, <l1.north>, "->"),
-      // prior 输出 → prior_loss ④
-      edge(<pout.south>, p(13.15, 14.875), "->"),
-      tag(<tpredz>, 12.55, 13.80, [$mu_phi, "logvar"_phi$], size: 5.0pt),
-      // 四项损失 → total_loss（求和总线）
-      edge(<l3.south>, p(6.35, 16.35)),
-      edge(<l2.south>, p(2.20, 16.35)),
-      edge(<l1.south>, p(9.55, 16.35)),
-      edge(<l4.south>, p(13.70, 16.35)),
-      edge(p(2.20, 16.35), p(13.70, 16.35)),
-      edge(p(8.60, 16.35), p(8.60, 16.75), "->"),
-    ))
+      top + top-edges + hazard-nodes + hazard-edges + dec-row + human-edges + prior-nodes + prior-edges + losses + z-edges + soft-edges + loss-edges + sum-edges
+    }))
   }, caption: [
-    `llm_translator` 训练前向结构。$z$ 训练时由后验重参数化采样、评估时取 $mu$；`EfficientPrior` 为高斯先验，`prior_loss` 为加权 KL。$d = 64$，$d_z = 128$，$4$ 头。
+    `llm_translator` 训练前向结构。源序列经 $4$ 层双向块编码后，由 $2$ 层潜解码块得到 `latent_hidden`，分别经 `latent_output_projection` 与 `latent_norm` 得后验均值 $mu$、经 `latent_logvar_projection` 得对数方差；$z$ 训练时由后验重参数化采样、评估时取 $mu$。`stop_head` 读取 $mu$ 并由 `hazard_prefix` 给出 `soft_prefix` 与 `stop_prob`。`EfficientPrior` 以 $z$ 前缀预测下一位置高斯分布，`prior_loss` 为以 `soft_prefix.detach()` 加权的 KL；人类解码器（$2$ 层）交叉注意力使用 `soft_prefix` 作为概率键掩码。† 表示共享权重，紫色虚线为 detach 权重路径。$d = 64$，$d_z = 128$，$4$ 头。
   ], supplement: [图])
 ]
