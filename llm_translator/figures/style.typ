@@ -350,8 +350,8 @@
   )
 }
 
-// 层叠卡片表示 N 层 Transformer 块：阴影提示重复，共享关系由颜色与图例表达。
-// 返回节点数组，调用处使用 `..stack-block(...)` 展开；主卡片在前，阴影置于其右下后方。
+// 单卡片表示 N 层 Transformer 块：重复次数仅由 × N 徽标表达，不绘制层叠阴影卡片。
+// 返回节点数组，调用处使用 `..stack-block(...)` 展开。
 #let stack-block(
   name,
   pos,
@@ -365,7 +365,6 @@
   badge: none,
   shape: none,
   shape-size: 4.9pt,
-  stack-offset: 0.050cm,
   inset: 3pt,
   min-w: 0cm,
   min-h: 0cm,
@@ -424,22 +423,7 @@
     inset: 0pt,
     layer: 0,
   )
-  let nodes = (main-node,)
-  for i in range(count - 1, 0, step: -1) {
-    nodes.push(node(
-      (rel: (i * stack-offset, -i * stack-offset), to: anchor-of(name, "center")),
-      [],
-      shape: rect,
-      corner-radius: corner-radius,
-      width: sz.w,
-      height: sz.h,
-      fill: white,
-      stroke: 0.5pt + st.stroke,
-      inset: 0pt,
-      layer: -1,
-    ))
-  }
-  nodes
+  (main-node,)
 }
 
 // 不可见边界节点：仅用于为区块提供统一的锚点（不绘制）。
@@ -474,13 +458,18 @@
   let enclosed = children
   if title != none {
     let ref = if title-ref == none { children.at(0) } else { title-ref }
-    let tbody = text(size: title-size, weight: "bold", fill: st.stroke)[#title]
-    let tm = measure(box(tbody))
+    // 标题骑在分组框上边线（白底断线），框外上方保持净空供走线。
+    let tbody = box(
+      inset: (x: 0.08cm, y: 0.01cm),
+      fill: white,
+      text(size: title-size, weight: "bold", fill: st.stroke)[#title],
+    )
+    let tm = measure(tbody)
     let tname = name + "-title"
     let tpos = if title-align == "west" {
-      (rel: (tm.width / 2 + 0.06cm, title-gap + tm.height / 2), to: anchor-of(ref, "north-west"))
+      (rel: (tm.width / 2 + 0.10cm, inset), to: anchor-of(ref, "north-west"))
     } else {
-      (rel: (0cm, title-gap + tm.height / 2), to: anchor-of(ref, "north"))
+      (rel: (0cm, inset), to: anchor-of(ref, "north"))
     }
     res.push(node(
       tpos,
@@ -494,7 +483,6 @@
       stroke: none,
       layer: 1,
     ))
-    enclosed = children + (label(tname),)
   }
   res.push(node(
     enclose: enclosed,
@@ -694,7 +682,26 @@
   + box(width: 0.21cm, height: 0.21cm, fill: rgb("#cfd9e1")),
 )
 
-#let legend(body) = align(center, text(size: 6.4pt)[#body])
+#let legend(body) = align(center, text(size: 6.8pt)[#body])
+
+// 图例色片：仅色块，无描边，避免与节点描边语义混淆。
+#let chip-swatch(kind) = box(
+  width: 0.30cm,
+  height: 0.20cm,
+  fill: palette.at(kind).fill,
+  radius: 1pt,
+  baseline: -0.045cm,
+)
+
+// 单节点 FFN：内部 Linear→SiLU→Linear 为标准件，交由图注说明，图内只保留拓扑。
+#let ffn-node(name, pos, kind, sub, title-size: 6.0pt, sub-size: 5.2pt, min-h: 0.74cm) = op(
+  name, pos, [FFN],
+  sub: sub,
+  kind: kind,
+  title-size: title-size,
+  sub-size: sub-size,
+  min-h: min-h,
+)
 
 // 统一的流程图画布：包裹 context 让节点函数可用 measure 做内容测量，
 // 并集中设定正交连线、箭头、边标签的默认样式。
