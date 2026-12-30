@@ -265,9 +265,16 @@
         else if kind == "causal-key" { r >= col and col < n - 1 }
         else if kind == "soft-prefix" { true }
         else if kind == "causal-soft-prefix" { r >= col }
+        else if kind == "hard-prefix" { col < n / 2 }
+        else if kind == "dual-prefix" { true }
         else { false }
-      let fill = if not active {
+      let fill = if kind == "hard-prefix" {
+        if col < n / 2 { rgb("#3d5568") } else { rgb("#eef1f4") }
+      } else if not active {
         rgb("#eef1f4")
+      } else if kind == "dual-prefix" {
+        // 硬前缀 + 软反向：左半硬前缀（实心），右半软权重（渐变）
+        if col < n / 2 { rgb("#3d5568") } else { soft-fills.at(col) }
       } else if kind in ("soft-prefix", "causal-soft-prefix") {
         soft-fills.at(col)
       } else {
@@ -277,7 +284,7 @@
         width: c * 1cm,
         height: c * 1cm,
         fill: fill,
-        stroke: if active { none } else { 0.3pt + rgb("#c3ccd6") },
+        stroke: if active or kind == "hard-prefix" { none } else { 0.3pt + rgb("#c3ccd6") },
       ))
     }
   }

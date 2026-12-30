@@ -9,8 +9,9 @@
 // 定义面板置于顶部空带；损失垂挂底部（②③ 左下纵列、① 中下、④ 右下），total 居左下汇总。
 // 走线全正交且互不交叉：latent_hidden 分叉（lvar 北口、stop_norm 左缘竖轨、z 西侧）；
 // z 扇出横轨（pri 竖轨 6.2 经顶部横轨入右列北口、mem 竖轨 7.0 折入 dec 西下口）；
-// soft_prefix 自面板底扇出横轨（② 垂直直挂、③ 左缘竖轨 0.9、ckm 竖轨 8.6 折入 dec 西下口、
-// detach 竖轨 0.2 经 total 下方横轨绕右缘入 ④ 东侧）；汇总流形走损失行下方横轨。
+// valid_hard 自面板底经 8.6 竖轨折入 dec 西下口（硬前缀前向）；
+// soft_prefix 自面板底扇出横轨（② 直挂、③ 左缘竖轨 0.9、detach 竖轨 0.2 经 total 下方横轨绕右缘入 ④ 东侧）；
+// 汇总流形走损失行下方横轨。
 
 #figure-page(width: 18cm, margin: (x: 0.3cm, y: 0.25cm))[
   #figure({
@@ -25,7 +26,7 @@
     v(0.06cm)
     legend[
       #box(maskgrid(kind: "causal", n: 4, c: 0.052, gap: 0.009))#h(0.05cm)因果掩码
-      #h(0.18cm)#box(maskgrid(kind: "soft-prefix", n: 4, c: 0.052, gap: 0.009))#h(0.05cm)soft\_prefix 乘法值门控（$p^s$）
+      #h(0.18cm)#box(maskgrid(kind: "dual-prefix", n: 4, c: 0.052, gap: 0.009))#h(0.05cm)硬前缀前向 $+$ 软 log 掩码反向（$log(p)^s$）
       #h(0.20cm)#line-sample(flow-stroke, len: 0.44cm)#h(0.06cm)主数据流
       #h(0.16cm)#line-sample(aux-stroke, len: 0.44cm)#h(0.06cm)detach 权重（梯度截断）
       #h(0.18cm)#text(fill: muted)[$dagger$] 权重绑定
@@ -74,7 +75,8 @@
           #set par(leading: 0.50em)
           $"soft_prefix" = exp("cumsum"(log sigma(-x)))$ #linebreak()
           $"stop_prob" = "shift"(sigma(x))$ #linebreak()
-          $"soft_len" = sum_t "soft_prefix"_t$
+          $"soft_len" = sum_t "soft_prefix"_t$ #linebreak()
+          $"valid_hard" = 1 ["log_prefix" > log tau]$
         ], size: 5.2pt),
         ..group-frame("haznote-f", (<haznote>), title: [定义（log 空间）], title-ref: <haznote>, kind: "lat", title-align: "west", title-size: 5.4pt, inset: 0.10cm),
       )
@@ -86,12 +88,14 @@
         op(<haz>, below(<shead>, gap: 0.32cm, align: "center"), [hazard\_prefix], kind: "lat", title-size: 5.9pt, min-h: 0.66cm),
         tensor(<sp>, (2.6cm, -11.28cm), [soft\_prefix], shape: [$(B, L)$], kind: "lat", size: 5.9pt, shape-size: 5.0pt, min-h: 0.66cm),
         tensor(<sprob>, (4.6cm, -11.28cm), [stop\_prob], shape: [$(B, L)$], kind: "lat", size: 5.9pt, shape-size: 5.0pt, min-h: 0.66cm),
-        ..group-frame("hazard-panel", (<snorm>, <shead>, <haz>, <sp>, <sprob>), title: [停止头与 hazard\_prefix], title-ref: <shead>, kind: "lat", title-align: "west", title-size: 5.4pt, inset: 0.09cm),
+        tensor(<vhard>, (6.9cm, -11.28cm), [valid\_hard], shape: [$(B, L)$], note: [$log p > log tau$], kind: "lat", size: 5.9pt, shape-size: 5.0pt, note-size: 4.8pt, min-h: 0.66cm),
+        ..group-frame("hazard-panel", (<sp>, <sprob>, <vhard>, <snorm>, <shead>, <haz>), title: [停止头与 hazard\_prefix], title-ref: <shead>, kind: "lat", title-align: "west", title-size: 5.4pt, inset: 0.09cm),
       )
       let fork-y = lane-below(<haz>, offset: 0.16cm)
       let fork = (anchor-of(<haz>, "center"), "|-", fork-y)
       let sp-on-fork = (anchor-of(<sp>, "center"), "|-", fork-y)
       let sprob-on-fork = (anchor-of(<sprob>, "center"), "|-", fork-y)
+      let vhard-on-fork = (anchor-of(<vhard>, "center"), "|-", fork-y)
       let hazard-edges = (
         dot("jsn", (anchor-of(<lvar>, "center"), "|-", lane-below(<ext>, offset: 0.15cm)), d: 0.07cm),
         edge((anchor-of(<lvar>, "center"), "|-", lane-below(<ext>, offset: 0.15cm)), ((0.3cm, 0cm), "|-", lane-below(<ext>, offset: 0.15cm))),
@@ -104,12 +108,14 @@
         edge(sp-on-fork, <sp.north>, "->"),
         edge(fork, sprob-on-fork),
         edge(sprob-on-fork, <sprob.north>, "->"),
+        edge(fork, vhard-on-fork),
+        edge(vhard-on-fork, <vhard.north>, "->"),
       )
 
       // ============ 中列：人类解码（竖向） ============
       let col2 = (
         tensor(<queries>, (10.8cm, -2.2cm), [queries], shape: [$(B, T+1, d)$], note: [start + prefix 嵌入], kind: "tok", size: 5.9pt, shape-size: 5.0pt, note-size: 5.0pt, min-h: 0.86cm),
-        ..stack-block(<dec>, below(<queries>, gap: 0.34cm, align: "center"), [DecoderBlock], kind: "dec", count: 2, mask: "causal-key", cross-mask: "soft-prefix", badge: [$times 2$], title-size: 5.9pt, badge-size: 5.2pt, min-h: 1.0cm),
+        ..stack-block(<dec>, below(<queries>, gap: 0.34cm, align: "center"), [DecoderBlock], kind: "dec", count: 2, mask: "causal", cross-mask: "dual-prefix", badge: [$times 2$], title-size: 5.9pt, badge-size: 5.2pt, min-h: 1.0cm),
         op(<hout>, below(<dec>, gap: 0.30cm, align: "center"), [human\_output\_ #linebreak() projection], kind: "tok", title-size: 5.7pt, min-h: 0.72cm),
         op(<hnorm>, below(<hout>, gap: 0.26cm, align: "center"), [human\_norm], kind: "tok", title-size: 5.7pt, min-h: 0.66cm),
         op(<unembed>, below(<hnorm>, gap: 0.26cm, align: "center"), [human\_unembed †], kind: "tok", title-size: 5.7pt, min-h: 0.66cm),
@@ -143,7 +149,7 @@
 
       // ============ 底部：损失（②③ 左下纵列、① 中下、④ 右下）+ 汇总 ============
       let loss-nodes = (
-        lossrow(<l2>, (3.6cm, -13.5cm), 2, [length\_loss], [$lambda dot "E"_B["soft_len"] \/ L_"max"$ #linebreak() 期望潜长价格], title-size: 5.7pt, desc-size: 4.9pt, min-h: 0.76cm),
+        lossrow(<l2>, (3.6cm, -13.5cm), 2, [length\_loss], [$lambda dot "E"_B["valid_len" + ("soft_len" - "detach"("soft_len"))] \/ L_"max"$ #linebreak() 硬前缀长度前向，soft\_len 反向（STE）], title-size: 5.7pt, desc-size: 4.9pt, min-h: 0.76cm),
         lossrow(<l3>, below(<l2>, gap: 0.34cm, align: "center"), 3, [reg\_loss], [方差 hinge $+$ 非对角 $rho^2$ #linebreak() soft\_prefix 加权、按位置中心化], title-size: 5.7pt, desc-size: 4.9pt, min-h: 0.76cm),
         lossrow(<l1>, (10.8cm, -13.5cm), 1, [token\_loss], [masked CE（含 EOS） #linebreak() $("CE"_"ct" + w_"eos" "CE"_"eos") \/ N_"valid"$], title-size: 5.7pt, desc-size: 4.9pt, min-h: 0.76cm),
         lossrow(<l4>, (15.0cm, -13.5cm), 4, [prior\_loss], [$w_t = "soft_prefix"_t$.detach() #linebreak() $sum_t w_t "KL"_t \/ sum_t w_t$], title-size: 5.7pt, desc-size: 4.9pt, min-h: 0.76cm),
@@ -165,12 +171,10 @@
         edge((mem-x, "|-", z-h-y), (mem-x, "|-", mem-entry), mem-entry, "->", label: tlabel([记忆 #linebreak() （KV Proj）], name-size: 5.0pt), label-pos: 0.5, label-side: right),
       )
 
-      // ============ soft_prefix 分发：扇出横轨；② 直挂、③ 左缘竖轨 0.9、ckm 竖轨 7.9、detach 左缘 0.2 ============
+      // ============ soft_prefix 分发：扇出横轨；② 直挂、③ 左缘竖轨 0.9、detach 左缘 0.2 ============
       let spfan-y = lane-below(<sprob>, offset: 0.32cm)
       let w3 = (0.9cm, 0cm)
       let det-x = (0.2cm, 0cm)
-      let ckm-x = (8.6cm, 0cm)
-      let ckm-entry = (rel: (0cm, -0.21cm), to: anchor-of(<dec>, "west"))
       let det-lane = lane-below(<ltot>, offset: 0.35cm)
       let det-right = (17.45cm, 0cm)
       let soft-edges = (
@@ -182,12 +186,19 @@
         dot("jl3", (w3, "|-", spfan-y), d: 0.07cm),
         edge((det-x, "|-", spfan-y), (w3, "|-", spfan-y)),
         edge((w3, "|-", spfan-y), (w3, "|-", anchor-of(<l3>, "center")), <l3.west>, "->"),
-        edge((w3, "|-", spfan-y), (ckm-x, "|-", spfan-y), label: [cross\_key\_mask], label-pos: 0.78, label-side: right),
-        dot("jckm", (ckm-x, "|-", spfan-y), d: 0.07cm),
-        edge((ckm-x, "|-", spfan-y), (ckm-x, "|-", ckm-entry), ckm-entry, "->"),
         edge((det-x, "|-", spfan-y), (det-x, "|-", det-lane), stroke: aux-stroke),
         edge((det-x, "|-", det-lane), (det-right, "|-", det-lane), stroke: aux-stroke),
         edge((det-right, "|-", det-lane), (det-right, "|-", anchor-of(<l4>, "center")), <l4.east>, "->", stroke: aux-stroke),
+      )
+
+      // ============ valid_hard → DecoderBlock 硬前缀 key mask（8.6 竖轨） ============
+      let vh-lane = (anchor-of(<vhard>, "center"), "|-", lane-below(<vhard>, offset: 0.45cm))
+      let vh-ckm-x = (8.6cm, 0cm)
+      let vh-entry = (rel: (0cm, -0.21cm), to: anchor-of(<dec>, "west"))
+      let hard-edges = (
+        edge(<vhard.south>, vh-lane),
+        edge(vh-lane, (vh-ckm-x, "|-", vh-lane), label: [valid\_hard 硬掩码], label-pos: 0.48, label-side: right),
+        edge((vh-ckm-x, "|-", vh-lane), (vh-ckm-x, "|-", vh-entry), vh-entry, "->"),
       )
 
       // ============ 损失输入与汇总流形 ============
@@ -207,7 +218,7 @@
         edge((anchor-of(<ltot>, "center"), "|-", sum-lane), <ltot.north>, "->"),
       )
 
-      col1 + col1-edges + def-nodes + hazard-nodes + hazard-edges + col2 + col2-edges + col3 + col3-edges + losses + z-edges + soft-edges + loss-edges + sum-edges
+      col1 + col1-edges + def-nodes + hazard-nodes + hazard-edges + col2 + col2-edges + col3 + col3-edges + losses + z-edges + soft-edges + hard-edges + loss-edges + sum-edges
     }))
   }, caption: [
     `llm_translator` 训练前向结构：编码、潜后验、停止头、双解码与先验分支的数据流及四项损失的组成；模块内部结构见图 2。

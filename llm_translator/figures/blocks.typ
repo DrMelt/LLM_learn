@@ -6,6 +6,7 @@
 // - FFN 内部（Linear → SiLU → Linear）为标准件，图内单节点 + 图例说明；残差公式以行下公式给出，
 //   与 shared/module/transformer_blocks.py 的实现一致；图注只做标识。
 // 排版：三个子图纵向排列、各自居中；(b) 残差线上下交替，避免与 memory 支路交叉。
+// 图例中 Cross 采用“硬前缀前向 + 软 log 反向”混合掩码图标。
 
 #figure-page(width: 18cm, margin: (x: 0.3cm, y: 0.25cm))[
   #figure({
@@ -16,6 +17,7 @@
       #chip-swatch("lat")#h(0.05cm)记忆 / 潜变量 #h(0.20cm)
       #box(maskgrid(kind: "key", n: 4, c: 0.052, gap: 0.009))#h(0.05cm)键屏蔽掩码
       #h(0.14cm)#box(maskgrid(kind: "causal", n: 4, c: 0.052, gap: 0.009))#h(0.05cm)因果掩码
+      #h(0.14cm)#box(maskgrid(kind: "dual-prefix", n: 4, c: 0.052, gap: 0.009))#h(0.05cm)前缀硬掩码 $+$ 软反向
     ]
     v(0.05cm)
     legend[
@@ -25,7 +27,7 @@
     ]
     v(0.05cm)
     legend[
-      FFN 均为 Linear → SiLU → Linear 标准前馈；注意力均为 $4$ 头
+      FFN 均为 Linear → SiLU → Linear 标准前馈；注意力均为 $4$ 头；Cross 训练时硬前缀前向、软 log 反向（推理仅硬前缀）
     ]
     v(0.12cm)
 
@@ -72,7 +74,7 @@
       let nodes = (
         tensor(<bin>, (0cm, 0cm), [$q$], shape: [$(B, N, d_q)$], size: 6.2pt, shape-size: 5.2pt, min-h: 0.76cm),
         op(<bqproj>, right-of(<bin>, gap: 0.24cm), [Q Proj], kind: "dec", title-size: 5.8pt, min-h: 0.68cm),
-        attn-box(<bcross>, right-of(<bqproj>, gap: 0.20cm), kind: "dec", mask: "key", label: [Cross], mask-c: 0.052, label-size: 5.8pt, min-h: 0.68cm),
+        attn-box(<bcross>, right-of(<bqproj>, gap: 0.20cm), kind: "dec", mask: "dual-prefix", label: [Cross], mask-c: 0.052, label-size: 5.8pt, min-h: 0.68cm),
         op(<boproj>, right-of(<bcross>, gap: 0.20cm), [Proj], kind: "dec", title-size: 5.8pt, min-h: 0.68cm),
         plus(<badd1>, right-of(<boproj>, gap: 0.28cm), d: 0.36cm),
         ffn-node(<bffnc>, right-of(<badd1>, gap: 0.28cm), "dec", [$d_q -> 4d_q -> d_q$], title-size: 6.0pt, sub-size: 5.0pt, min-h: 0.68cm),

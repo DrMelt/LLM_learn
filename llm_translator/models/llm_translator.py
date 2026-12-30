@@ -1,3 +1,4 @@
+import math
 from typing import cast
 
 import torch
@@ -260,6 +261,7 @@ class LLMTranslatorModel(TranslatorTrainingMixin):
         cross_key_mask_strength: float = 1.0,
         cross_attn_mask: torch.Tensor | None = None,
         cross_value_gate: torch.Tensor | None = None,
+        cross_soft_key_log_mask: torch.Tensor | None = None,
     ) -> torch.Tensor:
         for block in blocks:
             queries = block(
@@ -271,6 +273,7 @@ class LLMTranslatorModel(TranslatorTrainingMixin):
                 self_key_mask_strength=self_key_mask_strength,
                 cross_key_mask_strength=cross_key_mask_strength,
                 cross_value_gate=cross_value_gate,
+                cross_soft_key_log_mask=cross_soft_key_log_mask,
             )
         return queries
 
@@ -279,10 +282,10 @@ class LLMTranslatorModel(TranslatorTrainingMixin):
         cross_mask: torch.Tensor | None,
         strength: float = 1.0,
     ) -> tuple[torch.Tensor | None, torch.Tensor | None]:
-        """把人类解码器交叉注意力掩码拆成 SDPA 掩码与值门控。
+        """把布尔交叉掩码转换为 SDPA 原生掩码；浮点概率掩码转为值门控。
 
-        布尔掩码保持硬屏蔽语义；浮点存活概率不再转为压过内容打分的 ``log(p)``
-        加性偏置，而是转换为作用在 value 通道上的乘法门控 ``p ** strength``。
+        该接口保留给评估/缓存路径及兼容调用方。训练前向使用硬前缀掩码真正
+        截断交叉注意力，反向经软路径向停止头回传 CE 梯度。
         """
         if cross_mask is None:
             return None, None
@@ -290,9 +293,21 @@ class LLMTranslatorModel(TranslatorTrainingMixin):
             return module.key_mask_to_attn_mask(cross_mask), None
         return None, module.probability_gate(cross_mask, strength)
 
+    @staticmethod
+    def _hard_prefix_mask(
+        log_prefix: torch.Tensor,
+        threshold: float,
+    ) -> torch.Tensor:
+        """由对数存活概率得到单调硬前缀布尔掩码。"""
+        hard = log_prefix > math.log(threshold)
+        # 位置 0 必须保留，即使阈值异常也保持前缀非空
+        hard[:, 0] = True
+        return hard
+
     def _efficient_source(
         self, idx: torch.Tensor, has_padding: bool = True
     ) -> tuple[
+        torch.Tensor,
         torch.Tensor,
         torch.Tensor,
         torch.Tensor,
@@ -313,11 +328,10 @@ class LLMTranslatorModel(TranslatorTrainingMixin):
         ``(posterior_mean, posterior_logvar)`` 重参数化采样 ``z`` 作为人类解码器
         交叉注意力的记忆，评估时直接使用 ``posterior_mean``。
         ``stop_head`` 读取经 ``stop_norm`` 归一化的解码器隐状态，而不是已被
-        ``latent_norm`` 归一化、可能失去输入差异的 ``posterior_mean``；
-        高效向量的保留概率
-        不采样、不按阈值硬截断：``soft_prefix`` 在人类解码器交叉注意力中作为
-        乘法值门控使用（见 :meth:`_resolve_cross_mask`），不会改变 QK softmax
-        分布。
+        ``latent_norm`` 归一化、可能失去输入差异的 ``posterior_mean``。
+        返回的 ``valid_hard`` 由 ``log_prefix > log(stop_threshold)`` 构造，
+        训练前向用它真正截断人类解码器交叉注意力；``log_prefix`` 与
+        ``soft_prefix`` 分别供双路径软回传与正则化/长度项使用。
         """
         B, T = idx.shape
         if T > self.max_data_len:
@@ -355,15 +369,16 @@ class LLMTranslatorModel(TranslatorTrainingMixin):
         # latent_norm 的 posterior_mean 在残差坍缩时变成输入无关常量；
         # 梯度从 CE 与长度项回传
         stop_logits = self.stop_head(self.stop_norm(latent_hidden)).squeeze(-1)
-        soft_prefix, _log_prefix, soft_len, stop_prob = module.hazard_prefix(
+        soft_prefix, log_prefix, soft_len, stop_prob = module.hazard_prefix(
             stop_logits
         )
-        # 仅用于正则化与评估统计的确定性前缀，不参与前向注意力门控
-        valid_hard = soft_prefix > self.stop_threshold
+        # 累积存活概率超过阈值的单调硬前缀；训练前向用它真正截断交叉注意力
+        valid_hard = self._hard_prefix_mask(log_prefix, self.stop_threshold)
         return (
             posterior_mean,
             posterior_logvar,
             soft_prefix,
+            log_prefix,
             valid_hard,
             soft_len,
             stop_prob,
@@ -403,11 +418,15 @@ class LLMTranslatorModel(TranslatorTrainingMixin):
         z: torch.Tensor,
         prefix_tokens: torch.Tensor,
         has_padding: bool = True,
-        cross_key_mask: torch.Tensor | None = None,
+        cross_attn_mask: torch.Tensor | None = None,
+        cross_soft_key_log_mask: torch.Tensor | None = None,
         cross_key_mask_strength: float = 1.0,
         right_padding: bool = False,
     ) -> torch.Tensor:
         """运行人类解码器；``right_padding=True`` 时利用右侧 padding 跳过自掩码。
+
+        ``cross_attn_mask`` 为硬前缀 SDPA 掩码，``cross_soft_key_log_mask`` 为
+        训练时双路径软反向使用的对数存活概率；评估/生成传 ``None``。
 
         仅在调用方保证 padding 只出现在序列右侧时才能跳过人类解码器自注意力
         的键掩码：因果掩码会阻止有效 query 看到右侧 pad，且 pad 位置输出由 CE
@@ -425,16 +444,14 @@ class LLMTranslatorModel(TranslatorTrainingMixin):
             )
         else:
             self_mask = None
-        cross_attn_mask, cross_value_gate = self._resolve_cross_mask(
-            cross_key_mask, cross_key_mask_strength
-        )
         hidden = self._run_decoder(
             self.decoder_blocks,
             z,
             queries,
             self_key_mask=self_mask,
             cross_attn_mask=cross_attn_mask,
-            cross_value_gate=cross_value_gate,
+            cross_key_mask_strength=cross_key_mask_strength,
+            cross_soft_key_log_mask=cross_soft_key_log_mask,
         )
         return self._human_finalize(hidden)
 
@@ -447,7 +464,8 @@ class LLMTranslatorModel(TranslatorTrainingMixin):
         z: torch.Tensor,
         prefix_tokens: torch.Tensor,
         has_padding: bool = True,
-        cross_key_mask: torch.Tensor | None = None,
+        cross_attn_mask: torch.Tensor | None = None,
+        cross_soft_key_log_mask: torch.Tensor | None = None,
         cross_key_mask_strength: float = 1.0,
         right_padding: bool = False,
     ) -> torch.Tensor:
@@ -455,8 +473,9 @@ class LLMTranslatorModel(TranslatorTrainingMixin):
             z,
             prefix_tokens,
             has_padding,
-            cross_key_mask,
-            cross_key_mask_strength,
+            cross_attn_mask=cross_attn_mask,
+            cross_soft_key_log_mask=cross_soft_key_log_mask,
+            cross_key_mask_strength=cross_key_mask_strength,
             right_padding=right_padding,
         )
         return self.human_unembed(hidden)
@@ -475,7 +494,8 @@ class LLMTranslatorModel(TranslatorTrainingMixin):
         (
             posterior_mean,
             posterior_logvar,
-            cross_mask,
+            soft_prefix,
+            log_prefix,
             valid_hard,
             soft_len,
             stop_prob,
@@ -494,7 +514,8 @@ class LLMTranslatorModel(TranslatorTrainingMixin):
             z,
             target_ids[:, :-1],
             has_padding,
-            cross_key_mask=cross_mask,
+            cross_attn_mask=module.key_mask_to_attn_mask(valid_hard),
+            cross_soft_key_log_mask=log_prefix if self.training else None,
             cross_key_mask_strength=strength,
             right_padding=right_padding,
         )
@@ -506,7 +527,7 @@ class LLMTranslatorModel(TranslatorTrainingMixin):
             logits=logits,
             targets=targets,
             stop_prob=stop_prob,
-            soft_prefix=cross_mask,
+            soft_prefix=soft_prefix,
             valid_hard=valid_hard,
             soft_len=soft_len,
             z=z,
@@ -530,7 +551,7 @@ class LLMTranslatorModel(TranslatorTrainingMixin):
         self, idx: torch.Tensor, has_padding: bool = True
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         """返回后验均值、对数方差、停止概率与有效位置 mask，供评估与缓存使用。"""
-        posterior_mean, posterior_logvar, _, valid_hard, _, stop_prob = (
+        posterior_mean, posterior_logvar, _, _, valid_hard, _, stop_prob = (
             self._efficient_source(idx, has_padding)
         )
         return posterior_mean, posterior_logvar, stop_prob, valid_hard
@@ -640,16 +661,14 @@ class LLMTranslatorModel(TranslatorTrainingMixin):
         right_padding: bool = False,
     ) -> tuple[torch.Tensor, float, float]:
         """评估用一次前向返回 logits 与 EOS 指标，避免重复编码。"""
-        posterior_mean, _posterior_logvar, cross_mask, _, _, _ = (
+        posterior_mean, _posterior_logvar, _, _, valid_hard, _, _ = (
             self._efficient_source(idx, has_padding)
         )
-        strength = self._effective_prob_mask_strength()
         logits = self._human_outputs(
             posterior_mean,
             targets[:, :-1],
             has_padding,
-            cross_key_mask=cross_mask,
-            cross_key_mask_strength=strength,
+            cross_attn_mask=module.key_mask_to_attn_mask(valid_hard),
             right_padding=right_padding,
         )
         valid = targets != self.pad_id
@@ -672,7 +691,7 @@ class LLMTranslatorModel(TranslatorTrainingMixin):
     ) -> torch.Tensor:
         max_content_len = self.max_data_len - 1
         idx = idx[:, -max_content_len:]
-        posterior_mean, _posterior_logvar, cross_mask, _, _, _ = (
+        posterior_mean, _posterior_logvar, _, _, valid_hard, _, _ = (
             self._efficient_source(idx)
         )
         T = idx.shape[1]
@@ -682,8 +701,7 @@ class LLMTranslatorModel(TranslatorTrainingMixin):
             posterior_mean,
             steps=steps,
             temperature=temperature,
-            cross_key_mask=cross_mask,
-            cross_key_mask_strength=self._effective_prob_mask_strength(),
+            cross_key_mask=valid_hard,
         )
 
     def generate(

@@ -111,7 +111,7 @@ class TranslatorTrainingMixin(LLM_ModelBase):
     grad_log_interval: int = 0
     # 大于 0 时训练阶段长度价格从 0 线性升到 length_price 的步数；0 表示直接使用目标价格
     length_price_warmup_iters: int = 0
-    # 概率掩码强度，缩放乘法值门控 p ** strength；评估时始终使用目标强度
+    # 软路径概率掩码强度，缩放 log(p) 加性偏置；评估时始终使用目标强度
     prob_mask_strength: float = 1.0
     # 大于 0 时训练阶段概率掩码强度从 0 线性升到 prob_mask_strength 的步数
     prob_mask_strength_warmup_iters: int = 0
@@ -144,7 +144,7 @@ class TranslatorTrainingMixin(LLM_ModelBase):
         return self.length_price * progress
 
     def _effective_prob_mask_strength(self) -> float:
-        """当前训练步使用的概率掩码强度：线性预热，评估时使用目标强度。"""
+        """当前训练步使用的软路径掩码强度：线性预热，评估时使用目标强度。"""
         if self.prob_mask_strength_warmup_iters <= 0 or not self.training:
             return self.prob_mask_strength
         progress = min(1.0, self.iter_n / self.prob_mask_strength_warmup_iters)

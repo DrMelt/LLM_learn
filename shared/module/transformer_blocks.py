@@ -107,6 +107,7 @@ class CrossAttentionBlock(nn.Module):
         key_mask: torch.Tensor | None = None,
         key_mask_strength: float = 1.0,
         value_gate: torch.Tensor | None = None,
+        soft_key_log_mask: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """``attn_mask`` 为 SDPA 原生掩码，``key_mask`` 为对序列 a 的逐键掩码。"""
         b = b + self.attention(
@@ -116,6 +117,7 @@ class CrossAttentionBlock(nn.Module):
             key_mask=key_mask,
             key_mask_strength=key_mask_strength,
             value_gate=value_gate,
+            soft_key_log_mask=soft_key_log_mask,
         )
         b = b + self.feed_forward(self.feed_forward_norm(b))
         return b
@@ -171,6 +173,7 @@ class DecoderBlock(nn.Module):
         self_key_mask_strength: float = 1.0,
         cross_key_mask_strength: float = 1.0,
         cross_value_gate: torch.Tensor | None = None,
+        cross_soft_key_log_mask: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """``*_attn_mask`` 为 SDPA 原生掩码，``*_key_mask`` 为逐键布尔或概率掩码。"""
         x = x + self.cross_attention(
@@ -180,6 +183,7 @@ class DecoderBlock(nn.Module):
             key_mask=cross_key_mask,
             key_mask_strength=cross_key_mask_strength,
             value_gate=cross_value_gate,
+            soft_key_log_mask=cross_soft_key_log_mask,
         )
         x = x + self.feed_forward_cross(self.feed_forward_cross_norm(x))
         x = x + self.self_attention(

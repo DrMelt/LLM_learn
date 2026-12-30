@@ -167,10 +167,9 @@ def compute_losses(
       真实状态；``stop_prob_std`` 是逐位置跨样本标准差均值，用于判断停止头是否
       退化成与输入无关的常量。
 
-    ``mask_strength`` 仅记录当前训练步的概率掩码强度（用于人类解码器交叉注意
-    力的乘法值门控与日志诊断），不参与先验损失计算。正则化与先验 KL 均作用
-    于确定性后验均值 ``posterior_mean``；解码器重建使用重参数化采样得到的
-    ``z``。
+    ``mask_strength`` 仅记录当前训练步的软掩码强度（用于双路径软注意力的加性
+    偏置与日志诊断），不参与先验损失计算。正则化与先验 KL 均作用于确定性后验
+    均值 ``posterior_mean``；解码器重建使用重参数化采样得到的 ``z``。
 
     ``input_len`` 为每条样本的输入有效 token 数；``len_corr`` 给出它与逐样本
     期望高效向量长度 ``soft_len`` 的 Pearson 相关系数，用于观察长输入是否
@@ -199,13 +198,15 @@ def compute_losses(
 
     expected_len = soft_len.mean()
     valid_len = valid_hard.sum(dim=1).to(torch.float32)
+    # 前向价值使用实际硬前缀长度，反向保留 soft_len 的梯度（STE）
+    length_value = valid_len + (soft_len - soft_len.detach())
     len_corr = (
         _pearson_corr(input_len, soft_len)
         if input_len is not None
         else soft_len.new_zeros(())
     )
-    # 期望长度对每个位置的停止概率可微，直接作为长度成本
-    length_loss = length_price * expected_len / max_latent_len
+    # 长度成本前向按硬前缀长度计算，梯度经 soft_len 回传停止头
+    length_loss = length_price * length_value.mean() / max_latent_len
 
     reg_loss, variance, covariance, mean_sq, norm = regularizer(
         posterior_mean, soft_prefix
