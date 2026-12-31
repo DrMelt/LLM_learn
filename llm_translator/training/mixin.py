@@ -6,6 +6,9 @@ from shared.data import get_autoencode_batch, sample_batch_lengths
 from shared.model_base import LLM_ModelBase
 
 GRAD_CLIP_MAX_NORM: float = 30.0
+# FP16 GradScaler 允许的最小损失缩放倍数：防止连续溢出回退后缩放系数塌缩到
+# 下溢区间，导致整条 FP16 路径的梯度变成 0
+GRAD_SCALE_FLOOR: float = 1.0
 # 评估采样固定种子：同一评估配置每次构造同一评估批次，消除评估点间采样抖动
 EVAL_SAMPLE_SEED: int = 0
 
@@ -424,9 +427,11 @@ class TranslatorTrainingMixin(LLM_ModelBase):
 
         启用 FP16 时传入 ``grad_scaler``：反向前缩放损失，裁剪梯度前先
         ``unscale_``，由 scaler 在出现非有限梯度时跳过参数更新，并在未真正
-        更新时保持学习率调度器不变。``grad_log_interval > 0`` 且本步（更新后
-        的 ``iter_n``）是其倍数时，额外按损失分项与模块组统计梯度贡献，写入
-        ``last_grad_metrics``。
+        更新时保持学习率调度器不变；缩放系数被限制在不低于
+        ``GRAD_SCALE_FLOOR``，避免连续溢出后塌缩导致梯度整体下溢。
+        ``grad_log_interval > 0`` 且本步（更新后的 ``iter_n``）是其倍数时，
+        额外按损失分项与模块组统计梯度贡献，写入 ``last_grad_metrics``；
+        FP16 下同时记录缩放系数与是否跳过更新。
         """
         scaler = (
             grad_scaler
@@ -502,6 +507,19 @@ class TranslatorTrainingMixin(LLM_ModelBase):
         else:
             pre_clip_norm = math.nan
         step_skipped = scaler is not None and not math.isfinite(pre_clip_norm)
+        self.last_loss_terms = {}
+        # 出现非有限梯度时 scaler.step 会跳过参数更新；对应地跳过 scheduler
+        if scaler is not None:
+            scaler.step(optimizer)
+            scaler.update()
+            scale = float(scaler.get_scale())
+            if not math.isfinite(scale) or scale < GRAD_SCALE_FLOOR:
+                # update() 已清空本步 inf 状态，可立即改写下限倍率
+                scaler.update(new_scale=GRAD_SCALE_FLOOR)
+                scale = GRAD_SCALE_FLOOR
+        else:
+            optimizer.step()
+            scale = 1.0
         if collect_grads:
             grad_metrics["grad_norm_pre_clip"] = pre_clip_norm
             grad_metrics["grad_norm_post_clip"] = min(
@@ -511,15 +529,11 @@ class TranslatorTrainingMixin(LLM_ModelBase):
             grad_metrics["grad_clipped"] = (
                 1.0 if pre_clip_norm > GRAD_CLIP_MAX_NORM * (1 + 1e-6) else 0.0
             )
+            if scaler is not None:
+                grad_metrics["grad_scale"] = scale
+                grad_metrics["grad_skipped"] = 1.0 if step_skipped else 0.0
             self.last_grad_metrics = grad_metrics
             self.last_grad_step = self.iter_n + 1
-        self.last_loss_terms = {}
-        # 出现非有限梯度时 scaler.step 会跳过参数更新；对应地跳过 scheduler
-        if scaler is not None:
-            scaler.step(optimizer)
-            scaler.update()
-        else:
-            optimizer.step()
         if not step_skipped:
             scheduler.step()
         self.last_train_metrics = metric_acc.finalize(scale=1.0 / accum_steps)

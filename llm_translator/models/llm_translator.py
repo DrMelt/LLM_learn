@@ -322,8 +322,9 @@ class LLMTranslatorModel(TranslatorTrainingMixin):
         潜查询直接取 ``efficient_position``（``latent_dim``），由工作在
         ``latent_dim`` 的潜向量提取解码器对 ``memory_x`` 做交叉注意力，再经同维
         线性映射 ``latent_output_projection`` 与 ``latent_norm`` 得到后验均值
-        ``posterior_mean``，并由 ``latent_logvar_projection`` 得到裁剪后的后验
-        对数方差 ``posterior_logvar``。返回 ``(posterior_mean, posterior_logvar,
+        ``posterior_mean``，并由 ``latent_logvar_projection`` 在归一化后的
+        ``posterior_mean`` 上得到裁剪后的后验对数方差 ``posterior_logvar``。
+        返回 ``(posterior_mean, posterior_logvar,
         soft_prefix, valid_hard, soft_len, stop_prob)``；训练前向会对
         ``(posterior_mean, posterior_logvar)`` 重参数化采样 ``z`` 作为人类解码器
         交叉注意力的记忆，评估时直接使用 ``posterior_mean``。
@@ -359,16 +360,22 @@ class LLMTranslatorModel(TranslatorTrainingMixin):
             self_key_mask=None,
             cross_attn_mask=source_attn_mask,
         )
-        posterior_mean = self.latent_norm(
-            self.latent_output_projection(latent_hidden)
-        )
-        posterior_logvar = self.latent_logvar_projection(latent_hidden).clamp(
-            LOGVAR_MIN, LOGVAR_MAX
-        )
-        # 停止头输出 stop-after hazard：读取归一化后的解码器隐状态，避免只经过
-        # latent_norm 的 posterior_mean 在残差坍缩时变成输入无关常量；
-        # 梯度从 CE 与长度项回传
-        stop_logits = self.stop_head(self.stop_norm(latent_hidden)).squeeze(-1)
+        # 潜层最终投影与归一化放在 FP32：残差流范数增长时 FP16 投影可能溢出
+        with torch.autocast(device_type=idx.device.type, enabled=False):
+            posterior_mean = self.latent_norm(
+                self.latent_output_projection(latent_hidden.float())
+            )
+            # 方差头读取归一化后的后验均值：latent_hidden 的残差流范数随训练持续
+            # 增长，直接投影会令 logvar 迅速触顶裁剪并失去梯度
+            posterior_logvar = self.latent_logvar_projection(
+                posterior_mean
+            ).clamp(LOGVAR_MIN, LOGVAR_MAX)
+            # 停止头输出 stop-after hazard：读取归一化后的解码器隐状态，避免只经过
+            # latent_norm 的 posterior_mean 在残差坍缩时变成输入无关常量；
+            # 梯度从 CE 与长度项回传
+            stop_logits = self.stop_head(
+                self.stop_norm(latent_hidden.float())
+            ).squeeze(-1)
         soft_prefix, log_prefix, soft_len, stop_prob = module.hazard_prefix(
             stop_logits
         )
@@ -456,8 +463,15 @@ class LLMTranslatorModel(TranslatorTrainingMixin):
         return self._human_finalize(hidden)
 
     def _human_finalize(self, hidden: torch.Tensor) -> torch.Tensor:
-        """人类解码器块输出经同维线性映射与 LayerNorm 得到最终向量。"""
-        return self.human_norm(self.human_output_projection(hidden))
+        """人类解码器块输出经同维线性映射与 LayerNorm 得到最终向量。
+
+        线性映射在 FP32 中执行：残差流尺度过大或使用 FP16 autocast 时，
+        投影输出可能超过 FP16 上限并产生非有限值，导致 GradScaler 持续回退。
+        """
+        with torch.autocast(device_type=hidden.device.type, enabled=False):
+            return self.human_norm(
+                self.human_output_projection(hidden.float())
+            )
 
     def _human_outputs(
         self,

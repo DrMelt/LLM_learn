@@ -2,6 +2,7 @@ from typing import cast
 
 import torch
 from torch import nn
+from torch.nn import functional as F
 
 from shared import module
 
@@ -98,8 +99,16 @@ class EfficientPrior(nn.Module):
         x = self.input_norm(inputs) + self.position_embedding(positions).unsqueeze(0)
         for block in self.blocks:
             x = block(x)
-        prior_mean = self.mean_output(x)
-        prior_logvar = self.logvar_output(x).clamp(LOGVAR_MIN, LOGVAR_MAX)
+        # 输出头在 FP32 下计算，避免残差隐状态的尺度在 logvar 投影中主导；
+        # 先验均值继续读取原始隐状态，保持与已训练 checkpoint 的尺度一致，
+        # 仅 logvar 读数归一化隐状态，防止其随残差范数增长而触顶裁剪、失去梯度
+        with torch.autocast(device_type=z.device.type, enabled=False):
+            x_f = x.float()
+            prior_mean = self.mean_output(x_f)
+            x_norm = F.layer_norm(x_f, (x_f.shape[-1],))
+            prior_logvar = self.logvar_output(x_norm).clamp(
+                LOGVAR_MIN, LOGVAR_MAX
+            )
         return prior_mean, prior_logvar
 
     @torch.no_grad()
@@ -131,8 +140,13 @@ class EfficientPrior(nn.Module):
             for index, block in enumerate(blocks):
                 x, layer_kvs[index] = block.forward_step(x, layer_kvs[index])
             hidden = x[:, 0]
-            prior_mean = self.mean_output(hidden)
-            prior_logvar = self.logvar_output(hidden).clamp(LOGVAR_MIN, LOGVAR_MAX)
+            with torch.autocast(device_type=hidden.device.type, enabled=False):
+                hidden_f = hidden.float()
+                prior_mean = self.mean_output(hidden_f)
+                hidden_norm = F.layer_norm(hidden_f, (hidden_f.shape[-1],))
+                prior_logvar = self.logvar_output(hidden_norm).clamp(
+                    LOGVAR_MIN, LOGVAR_MAX
+                )
             z = prior_mean + torch.exp(0.5 * prior_logvar) * torch.randn_like(
                 prior_mean
             )

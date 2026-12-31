@@ -168,6 +168,8 @@ GRAD_SUMMARY_METRICS: frozenset[str] = frozenset(
         "grad_norm_post_clip",
         "grad_clip_max_norm",
         "grad_clipped",
+        "grad_scale",
+        "grad_skipped",
     }
 )
 
@@ -371,6 +373,17 @@ def _grad_norm_summary(
                 style=CAUTION_STYLE if did_clip else NOTE_STYLE,
             )
         )
+    scale = grad_metrics.get("grad_scale")
+    if scale is not None:
+        items.append(
+            Text.assemble(
+                ("FP16 缩放 ", SUB_LABEL_STYLE),
+                _format_metric(scale, width=6),
+            )
+        )
+    skipped = grad_metrics.get("grad_skipped")
+    if skipped is not None and _metric_value(skipped) >= 0.5:
+        items.append(Text("已跳过更新", style="bold red"))
     return pack_items("总梯度范数  ", items, width, 12)
 
 
