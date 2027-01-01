@@ -144,6 +144,54 @@ def parse_args() -> argparse.Namespace:
         help="长度价格从 0 线性升到目标值的步数，0 表示直接使用目标值",
     )
     parser.add_argument(
+        "--stop-loss-weight",
+        type=float,
+        default=None,
+        help="内容充分性停止监督（BCE）的权重，0 表示关闭",
+    )
+    parser.add_argument(
+        "--stop-sufficiency-lambda",
+        type=float,
+        default=None,
+        help="可微期望目标 E_q[CE(K)+λK] 中每个潜位置的长度代价 λ",
+    )
+    parser.add_argument(
+        "--stop-sufficiency-lambda-warmup-iters",
+        type=int,
+        default=None,
+        help="充分性目标中长度惩罚 λ 从 0 线性升到目标值的步数，0 表示直接使用目标值",
+    )
+    parser.add_argument(
+        "--stop-sufficiency-temperature",
+        type=float,
+        default=None,
+        help="局部边界软标签 BCE 的温度 T，越小目标越接近硬 0/1",
+    )
+    parser.add_argument(
+        "--stop-sufficiency-interval",
+        type=int,
+        default=None,
+        help="每隔多少步执行一次局部三点充分性探针",
+    )
+    parser.add_argument(
+        "--stop-sufficiency-samples",
+        type=int,
+        default=None,
+        help="每次充分性探针采样的样本数，0 表示整个 batch",
+    )
+    parser.add_argument(
+        "--position-variance-weight",
+        type=float,
+        default=None,
+        help="逐位置方差下限 hinge 的权重，0 表示关闭",
+    )
+    parser.add_argument(
+        "--prefix-truncation-prob",
+        type=float,
+        default=None,
+        help="训练期随机截断潜前缀到 k∈[8,L] 的概率，0 表示关闭",
+    )
+    parser.add_argument(
         "--prob-mask-strength",
         type=float,
         default=None,
@@ -237,6 +285,14 @@ def parse_args() -> argparse.Namespace:
         "length_price_warmup_iters": 1000,
         "prob_mask_strength": 1.0,
         "prob_mask_strength_warmup_iters": 0,
+        "stop_loss_weight": 0.1,
+        "stop_sufficiency_lambda": 0.1,
+        "stop_sufficiency_lambda_warmup_iters": 2000,
+        "stop_sufficiency_temperature": 0.05,
+        "stop_sufficiency_interval": 4,
+        "stop_sufficiency_samples": 8,
+        "position_variance_weight": 0.5,
+        "prefix_truncation_prob": 0.1,
         "grad_log_interval": 100,
         "length_bucket_size": 32,
         "num_q_heads": 4,
@@ -260,6 +316,14 @@ def parse_args() -> argparse.Namespace:
         "length_price_warmup_iters": 10,
         "prob_mask_strength": 1.0,
         "prob_mask_strength_warmup_iters": 0,
+        "stop_loss_weight": 0.1,
+        "stop_sufficiency_lambda": 0.1,
+        "stop_sufficiency_lambda_warmup_iters": 10,
+        "stop_sufficiency_temperature": 0.05,
+        "stop_sufficiency_interval": 4,
+        "stop_sufficiency_samples": 4,
+        "position_variance_weight": 0.5,
+        "prefix_truncation_prob": 0.1,
         "grad_log_interval": 5,
         "length_bucket_size": 32,
         "num_q_heads": 4,
@@ -317,6 +381,22 @@ def parse_args() -> argparse.Namespace:
         parser.error(
             "--prob-mask-strength 与 --prob-mask-strength-warmup-iters 不能为负"
         )
+    if args.stop_loss_weight < 0:
+        parser.error("--stop-loss-weight 不能为负")
+    if args.stop_sufficiency_lambda < 0:
+        parser.error("--stop-sufficiency-lambda 不能为负")
+    if args.stop_sufficiency_lambda_warmup_iters < 0:
+        parser.error("--stop-sufficiency-lambda-warmup-iters 不能为负")
+    if args.stop_sufficiency_temperature <= 0:
+        parser.error("--stop-sufficiency-temperature 必须大于 0")
+    if args.stop_sufficiency_interval < 1:
+        parser.error("--stop-sufficiency-interval 必须大于 0")
+    if args.stop_sufficiency_samples < 0:
+        parser.error("--stop-sufficiency-samples 不能为负")
+    if args.position_variance_weight < 0:
+        parser.error("--position-variance-weight 不能为负")
+    if not 0.0 <= args.prefix_truncation_prob <= 1.0:
+        parser.error("--prefix-truncation-prob 必须位于 [0, 1] 之间")
     if args.bf16 and not _bf16_supported(DEVICE):
         parser.error(f"--bf16 需要设备支持 BF16 autocast，当前设备: {DEVICE}")
     if args.fp16 and not _fp16_supported(DEVICE):
@@ -445,7 +525,8 @@ def _print_launch_info(args: argparse.Namespace, train_env: model_env.TrainEnv) 
                         f"cov={model.regularizer.covariance_weight}  "
                         f"mean={model.regularizer.mean_weight}  "
                         f"norm={model.regularizer.norm_weight}  "
-                        f"var_target={model.regularizer.variance_target}"
+                        f"var_target={model.regularizer.variance_target}  "
+                        f"pos_var={model.regularizer.position_variance_weight}"
                     ),
                 ),
             ]
@@ -501,6 +582,21 @@ def _print_launch_info(args: argparse.Namespace, train_env: model_env.TrainEnv) 
                 f"target={args.prob_mask_strength}  "
                 f"warmup_iters={args.prob_mask_strength_warmup_iters}"
             ),
+        ),
+        (
+            "stop_supervision",
+            (
+                f"weight={args.stop_loss_weight}  "
+                f"lambda={args.stop_sufficiency_lambda}  "
+                f"lambda_warmup={args.stop_sufficiency_lambda_warmup_iters}  "
+                f"temperature={args.stop_sufficiency_temperature}  "
+                f"interval={args.stop_sufficiency_interval}  "
+                f"samples={args.stop_sufficiency_samples or 'all'}"
+            ),
+        ),
+        (
+            "prefix_truncation",
+            f"prob={args.prefix_truncation_prob}",
         ),
         (
             "grad_log",
@@ -567,6 +663,7 @@ def train() -> None:
             prior_n_layer=4,
             prior_kl_weight=0.1,
             prob_mask_strength=args.prob_mask_strength,
+            latent_position_variance_weight=args.position_variance_weight,
         )
         train_env.set_model(model)
     else:
@@ -584,6 +681,9 @@ def train() -> None:
             or getattr(train_env.model.latent_norm, "weight", None) is not None
             or not hasattr(train_env.model, "prior")
             or not hasattr(train_env.model.prior, "logvar_output")
+            or not hasattr(train_env.model, "stop_norm")
+            or not hasattr(train_env.model, "stop_content_head")
+            or not hasattr(train_env.model, "stop_position_bias")
         ):
             raise RuntimeError("checkpoint 与当前结构不兼容，请重新训练")
     assert train_env.model is not None
@@ -601,6 +701,18 @@ def train() -> None:
     )
     train_env.model.length_bucket_size = args.length_bucket_size
     train_env.model.precision = args.precision
+    train_env.model.stop_loss_weight = args.stop_loss_weight
+    train_env.model.stop_sufficiency_lambda = args.stop_sufficiency_lambda
+    train_env.model.stop_sufficiency_lambda_warmup_iters = (
+        args.stop_sufficiency_lambda_warmup_iters
+    )
+    train_env.model.stop_sufficiency_temperature = args.stop_sufficiency_temperature
+    train_env.model.stop_sufficiency_interval = args.stop_sufficiency_interval
+    train_env.model.stop_sufficiency_samples = args.stop_sufficiency_samples
+    train_env.model.prefix_truncation_prob = args.prefix_truncation_prob
+    train_env.model.regularizer.position_variance_weight = (
+        args.position_variance_weight
+    )
     train_env.model_summary(input_size=(1, args.max_data_len))
 
     train_env.setup_optimizers(

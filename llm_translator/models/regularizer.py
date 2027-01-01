@@ -71,13 +71,16 @@ class EfficientVectorRegularizer(nn.Module):
     以 detach 后的 ``soft_prefix`` 为逐位置样本权重，在位置内中心化后的
     跨样本偏离上统计：``variance`` 为逐维标准差低于目标的 hinge，``covariance``
     为相关矩阵非对角平方均值（促进维度解耦），``mean_sq`` 约束位置均值幅度，
-    ``norm`` 约束整体范数。前向返回 ``(total, variance, covariance, mean_sq, norm)``。
+    ``norm`` 约束整体范数。``position_variance`` 是逐位置跨样本标准差的
+    方差下限 hinge，防止单个潜位置塌缩后仍被加权平均掩盖。前向返回
+    ``(total, variance, covariance, mean_sq, norm, position_variance)``。
     """
 
     variance_weight: float = 0.5
     covariance_weight: float = 0.5
     mean_weight: float = 0.0
     norm_weight: float = 0.0
+    position_variance_weight: float = 0.0
     variance_target: float = 0.5
 
     def __init__(
@@ -87,13 +90,23 @@ class EfficientVectorRegularizer(nn.Module):
         norm_weight: float,
         variance_target: float,
         mean_weight: float = 0.0,
+        position_variance_weight: float = 0.0,
     ):
         super().__init__()
         self.variance_weight = variance_weight
         self.covariance_weight = covariance_weight
         self.mean_weight = mean_weight
         self.norm_weight = norm_weight
+        self.position_variance_weight = position_variance_weight
         self.variance_target = variance_target
+
+    @staticmethod
+    def _position_std(z: torch.Tensor) -> torch.Tensor:
+        """逐位置跨样本标准差（形状 ``(L,)``），保留梯度以约束单点塌缩。"""
+        z_f = z.float()
+        with torch.autocast(device_type=z.device.type, enabled=False):
+            var = z_f.var(dim=0, unbiased=False).mean(dim=-1)
+            return torch.sqrt(var + _VAR_EPS)
 
     def forward(
         self, z: torch.Tensor, weights: torch.Tensor
@@ -103,9 +116,15 @@ class EfficientVectorRegularizer(nn.Module):
         torch.Tensor,
         torch.Tensor,
         torch.Tensor,
+        torch.Tensor,
     ]:
         std, corr, mean_sq, norm, _ = weighted_latent_stats(z, weights)
         variance = F.relu(self.variance_target - std).mean()
+        if z.shape[0] > 1:
+            pos_std = self._position_std(z)
+            position_variance = F.relu(self.variance_target - pos_std).mean()
+        else:
+            position_variance = z.new_zeros(())
         dim = z.shape[-1]
         off_diagonal = corr - torch.diag_embed(corr.diagonal())
         covariance = (
@@ -118,5 +137,6 @@ class EfficientVectorRegularizer(nn.Module):
             + self.covariance_weight * covariance
             + self.mean_weight * mean_sq
             + self.norm_weight * norm
+            + self.position_variance_weight * position_variance
         )
-        return total, variance, covariance, mean_sq, norm
+        return total, variance, covariance, mean_sq, norm, position_variance

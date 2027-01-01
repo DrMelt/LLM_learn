@@ -3,6 +3,7 @@ from typing import cast
 
 import torch
 from torch import nn
+from torch.nn import functional as F
 
 from shared import module
 from shared.data import CharacterMapper
@@ -57,6 +58,7 @@ class LLMTranslatorModel(TranslatorTrainingMixin):
         prior_kl_weight: float = 0.1,
         prob_mask_strength: float = 1.0,
         latent_head_dim: int | None = None,
+        latent_position_variance_weight: float = 0.0,
     ):
         super().__init__(
             vocab_map=vocab_map,
@@ -85,6 +87,8 @@ class LLMTranslatorModel(TranslatorTrainingMixin):
         )
         if prob_mask_strength < 0.0:
             raise ValueError("prob_mask_strength 不能为负")
+        if latent_position_variance_weight < 0.0:
+            raise ValueError("latent_position_variance_weight 不能为负")
 
         self.n_embd: int = n_embd
         self.latent_dim: int = latent_dim
@@ -99,6 +103,25 @@ class LLMTranslatorModel(TranslatorTrainingMixin):
         self.prob_mask_strength: float = prob_mask_strength
         self.eos_weight: float = eos_weight
         self.prior_kl_weight: float = prior_kl_weight
+        # 停止头内容特征与显式位置偏置；停止监督权重/搜索参数由训练脚本设置
+        self.stop_content_features: int = 2
+        self.stop_loss_weight: float = 0.0
+        self.stop_sufficiency_lambda: float = 0.1
+        self.stop_sufficiency_lambda_warmup_iters: int = 0
+        self.stop_sufficiency_temperature: float = 0.05
+        self.stop_sufficiency_interval: int = 4
+        self.stop_sufficiency_samples: int = 8
+        self._stop_probe_pending: bool = False
+        self._stop_probe_scale: float = 1.0
+        self._last_stop_probe_metrics: dict[str, float | torch.Tensor] = {}
+        self._last_stop_ce_curve: dict[int, float] = {}
+        self._last_stop_ce_tail_gain: float = 0.0
+        self._last_stop_local_k: torch.Tensor | None = None
+        self._last_stop_local_ce: torch.Tensor | None = None
+        self._last_stop_local_delta_minus: torch.Tensor | None = None
+        self._last_stop_local_delta_plus: torch.Tensor | None = None
+        # 训练期随机前缀截断概率（0 表示关闭）
+        self.prefix_truncation_prob: float = 0.0
         self.pad_id: int = vocab_map.stoi[vocab_map.pad_token]
         self.eos_id: int = vocab_map.stoi[vocab_map.eos_token]
         self.last_loss_metrics: dict[str, float | torch.Tensor] = {}
@@ -127,6 +150,15 @@ class LLMTranslatorModel(TranslatorTrainingMixin):
         )
         self.stop_norm: nn.LayerNorm = nn.LayerNorm(latent_dim)
         self.stop_head: nn.Linear = nn.Linear(latent_dim, 1)
+        # 内容充分性特征（后验 logvar 均值、隐状态对数范数）的线性读数，
+        # 零初始化使旧 checkpoint 兼容且训练初期不扰动既有停止头
+        self.stop_content_head: nn.Linear = nn.Linear(
+            self.stop_content_features, 1, bias=False
+        )
+        # 显式位置偏置：把固定位置模板从内容通路中剥离，便于监控内容方差
+        self.stop_position_bias: nn.Parameter = nn.Parameter(
+            torch.zeros(max_latent_len)
+        )
         self.human_output_projection: nn.Linear = nn.Linear(
             n_embd, n_embd, bias=False
         )
@@ -180,6 +212,7 @@ class LLMTranslatorModel(TranslatorTrainingMixin):
             norm_weight=latent_norm_weight,
             variance_target=variance_target,
             mean_weight=latent_mean_weight,
+            position_variance_weight=latent_position_variance_weight,
         )
 
         self.apply(self._init_weights)
@@ -188,6 +221,7 @@ class LLMTranslatorModel(TranslatorTrainingMixin):
         # 初始停止概率很低，使 soft_prefix 接近 1、高效前缀接近全长，
         # 再由重建 CE 与长度价格决定收缩
         nn.init.constant_(self.stop_head.bias, -5.0)
+        nn.init.zeros_(self.stop_content_head.weight)
         # 初始后验方差较小，避免重参数化噪声淹没初始潜向量信号
         nn.init.normal_(self.latent_logvar_projection.weight, mean=0.0, std=0.01)
         nn.init.constant_(self.latent_logvar_projection.bias, -3.0)
@@ -299,6 +333,14 @@ class LLMTranslatorModel(TranslatorTrainingMixin):
             return module.key_mask_to_attn_mask(cross_mask), None
         return None, module.probability_gate(cross_mask, strength)
 
+    def _effective_stop_lambda(self) -> float:
+        """当前训练步的长度惩罚系数；warmup_iters>0 时从 0 线性升到目标值。"""
+        warmup = int(self.stop_sufficiency_lambda_warmup_iters)
+        if warmup <= 0 or not self.training:
+            return self.stop_sufficiency_lambda
+        progress = min(1.0, self.iter_n / warmup)
+        return self.stop_sufficiency_lambda * progress
+
     @staticmethod
     def _hard_prefix_mask(
         log_prefix: torch.Tensor,
@@ -310,9 +352,127 @@ class LLMTranslatorModel(TranslatorTrainingMixin):
         hard[:, 0] = True
         return hard
 
+    def _compute_stop_local_marginals(
+        self,
+        posterior_mean: torch.Tensor,
+        targets: torch.Tensor,
+        valid_hard: torch.Tensor,
+        *,
+        has_padding: bool,
+        right_padding: bool,
+        max_samples: int | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        """在当前硬前缀长度附近做局部三点探针。
+
+        对每条探针样本取当前硬前缀长度 ``k``，只解码教师强制下的三个相邻
+        前缀 ``k-1``、``k``、``k+1``，返回
+        ``(k, ce_current, delta_minus, delta_plus)``：
+
+        - ``ce_current = C(k)``；
+        - ``delta_minus = C(k-1) - C(k)``：砍掉最后一位的 CE 增量；
+        - ``delta_plus = C(k) - C(k+1)``：多留一位的 CE 收益。
+
+        整个过程 ``no_grad``，仅生成局部边界的目标系数，不做全位置枚举。
+        """
+        with torch.no_grad():
+            batch = posterior_mean.shape[0]
+            n = batch if max_samples is None else min(max_samples, batch)
+            pm = posterior_mean[:n].detach()
+            y = targets[:n]
+            valid = y != self.pad_id
+            counts = valid.sum(dim=1).clamp_min(1)
+            max_len = self.max_latent_len
+            k = valid_hard[:n].sum(dim=1).to(torch.long).clamp(1, max_len)
+            k_prev = (k - 1).clamp(min=1)
+            k_next = (k + 1).clamp(max=max_len)
+            positions = torch.arange(max_len, device=pm.device).unsqueeze(0)
+
+            def ce_at(lengths: torch.Tensor) -> torch.Tensor:
+                mask = positions < lengths.unsqueeze(1)
+                logits = self._human_outputs(
+                    pm,
+                    y[:, :-1],
+                    has_padding,
+                    cross_attn_mask=module.key_mask_to_attn_mask(mask),
+                    right_padding=right_padding,
+                )
+                token_ce = F.cross_entropy(
+                    logits.reshape(-1, logits.shape[-1]),
+                    y.reshape(-1),
+                    ignore_index=self.pad_id,
+                    reduction="none",
+                ).view_as(y)
+                return (token_ce * valid).sum(dim=1) / counts
+
+            ce_current = ce_at(k)
+            ce_prev = ce_at(k_prev)
+            ce_next = ce_at(k_next)
+            delta_minus = ce_prev - ce_current
+            delta_plus = ce_current - ce_next
+            return k, ce_current, delta_minus, delta_plus
+
+    def _compute_stop_sufficiency_curve(
+        self,
+        posterior_mean: torch.Tensor,
+        targets: torch.Tensor,
+        *,
+        has_padding: bool,
+        right_padding: bool,
+        max_samples: int | None = None,
+    ) -> torch.Tensor:
+        """用教师强制前缀掩码计算全位置 k=1..L 的逐样本 token CE 曲线。
+
+        对每个 k 仅保留前 ``k`` 个有效潜位置，返回 shape ``(n, L)`` 的逐样本
+        平均 token CE（第 k-1 列对应 k）。整个过程 ``no_grad``；训练探针使用
+        局部三点估计（``_compute_stop_local_marginals``），本方法保留给离线
+        评估与验收指标（完整 CE(k) 曲线与 tail gain），不参与训练循环。
+        """
+        with torch.no_grad():
+            batch = posterior_mean.shape[0]
+            n = batch if max_samples is None else min(max_samples, batch)
+            pm = posterior_mean[:n].detach()
+            y = targets[:n]
+            valid = y != self.pad_id
+            counts = valid.sum(dim=1).clamp_min(1)
+            max_len = self.max_latent_len
+            ce_list: list[torch.Tensor] = []
+            for k in range(1, max_len + 1):
+                mask = torch.zeros(
+                    (n, max_len), dtype=torch.bool, device=pm.device
+                )
+                mask[:, :k] = True
+                logits = self._human_outputs(
+                    pm,
+                    y[:, :-1],
+                    has_padding,
+                    cross_attn_mask=module.key_mask_to_attn_mask(mask),
+                    right_padding=right_padding,
+                )
+                token_ce = F.cross_entropy(
+                    logits.reshape(-1, logits.shape[-1]),
+                    y.reshape(-1),
+                    ignore_index=self.pad_id,
+                    reduction="none",
+                ).view_as(y)
+                ce_list.append((token_ce * valid).sum(dim=1) / counts)
+            ce_stack = torch.stack(ce_list, dim=1)
+            self._last_stop_ce_curve = {
+                k: float(ce_stack[:, k - 1].mean())
+                for k in range(1, max_len + 1)
+            }
+            if max_len > 16:
+                tail_min = ce_stack[:, 16:].min(dim=1).values
+                self._last_stop_ce_tail_gain = float(
+                    (ce_stack[:, 15] - tail_min).mean()
+                )
+            else:
+                self._last_stop_ce_tail_gain = 0.0
+            return ce_stack
+
     def _efficient_source(
         self, idx: torch.Tensor, has_padding: bool = True
     ) -> tuple[
+        torch.Tensor,
         torch.Tensor,
         torch.Tensor,
         torch.Tensor,
@@ -331,11 +491,13 @@ class LLMTranslatorModel(TranslatorTrainingMixin):
         ``posterior_mean``，并由 ``latent_logvar_projection`` 在归一化后的
         ``posterior_mean`` 上得到裁剪后的后验对数方差 ``posterior_logvar``。
         返回 ``(posterior_mean, posterior_logvar,
-        soft_prefix, valid_hard, soft_len, stop_prob)``；训练前向会对
-        ``(posterior_mean, posterior_logvar)`` 重参数化采样 ``z`` 作为人类解码器
+        soft_prefix, valid_hard, soft_len, stop_prob, stop_logits)``；训练前向会
+        对 ``(posterior_mean, posterior_logvar)`` 重参数化采样 ``z`` 作为人类解码器
         交叉注意力的记忆，评估时直接使用 ``posterior_mean``。
         ``stop_head`` 读取经 ``stop_norm`` 归一化的解码器隐状态，而不是已被
-        ``latent_norm`` 归一化、可能失去输入差异的 ``posterior_mean``。
+        ``latent_norm`` 归一化、可能失去输入差异的 ``posterior_mean``；停止
+        logits 还叠加显式位置偏置 ``stop_position_bias`` 与内容充分性特征
+        （后验 logvar 均值、隐状态对数范数）的零初始化读数。
         返回的 ``valid_hard`` 由 ``log_prefix > log(stop_threshold)`` 构造，
         训练前向用它真正截断人类解码器交叉注意力；``log_prefix`` 与
         ``soft_prefix`` 分别供双路径软回传与正则化/长度项使用。
@@ -378,10 +540,22 @@ class LLMTranslatorModel(TranslatorTrainingMixin):
             ).clamp(LOGVAR_MIN, LOGVAR_MAX)
             # 停止头输出 stop-after hazard：读取归一化后的解码器隐状态，避免只经过
             # latent_norm 的 posterior_mean 在残差坍缩时变成输入无关常量；
-            # 梯度从 CE 与长度项回传
-            stop_logits = self.stop_head(
-                self.stop_norm(latent_hidden.float())
-            ).squeeze(-1)
+            # 梯度从 CE、长度项与充分性监督回传
+            latent_hidden_f = latent_hidden.float()
+            with torch.no_grad():
+                hidden_rms = latent_hidden_f.pow(2).mean(dim=-1).sqrt()
+                content_features = torch.stack(
+                    [
+                        posterior_logvar.mean(dim=-1) * 0.25,
+                        torch.log(hidden_rms + 1e-6),
+                    ],
+                    dim=-1,
+                )
+            stop_logits = (
+                self.stop_head(self.stop_norm(latent_hidden_f)).squeeze(-1)
+                + self.stop_content_head(content_features).squeeze(-1)
+                + self.stop_position_bias[: latent_hidden.shape[1]]
+            )
         soft_prefix, log_prefix, soft_len, stop_prob = module.hazard_prefix(
             stop_logits
         )
@@ -395,6 +569,7 @@ class LLMTranslatorModel(TranslatorTrainingMixin):
             valid_hard,
             soft_len,
             stop_prob,
+            stop_logits,
         )
 
     @staticmethod
@@ -519,6 +694,7 @@ class LLMTranslatorModel(TranslatorTrainingMixin):
             valid_hard,
             soft_len,
             stop_prob,
+            stop_logits,
         ) = self._efficient_source(idx, has_padding)
         if targets is not None and targets.shape[1] > self.max_data_len:
             raise ValueError("目标长度超过 max_data_len")
@@ -530,23 +706,86 @@ class LLMTranslatorModel(TranslatorTrainingMixin):
         )
         target_ids = idx if targets is None else targets
         strength = self._effective_prob_mask_strength()
+        decoder_valid = valid_hard
+        soft_log_mask = log_prefix if self.training else None
+        truncation_prob = float(self.prefix_truncation_prob)
+        if (
+            self.training
+            and truncation_prob > 0.0
+            and torch.rand(()) < truncation_prob
+        ):
+            batch_size, latent_len = valid_hard.shape
+            low = min(8, latent_len)
+            trunc_lens = torch.randint(
+                low,
+                latent_len + 1,
+                (batch_size, 1),
+                device=valid_hard.device,
+            )
+            positions = torch.arange(latent_len, device=valid_hard.device)
+            keep = positions.unsqueeze(0) < trunc_lens
+            decoder_valid = valid_hard & keep
+            if soft_log_mask is not None:
+                soft_log_mask = soft_log_mask.masked_fill(~keep, -30.0)
         logits = self._human_outputs(
             z,
             target_ids[:, :-1],
             has_padding,
-            cross_attn_mask=module.key_mask_to_attn_mask(valid_hard),
-            cross_soft_key_log_mask=log_prefix if self.training else None,
+            cross_attn_mask=module.key_mask_to_attn_mask(decoder_valid),
+            cross_soft_key_log_mask=soft_log_mask if self.training else None,
             cross_key_mask_strength=strength,
             right_padding=right_padding,
         )
         if targets is None:
             return logits, None
 
+        stop_local_k: torch.Tensor | None = None
+        stop_local_ce: torch.Tensor | None = None
+        stop_local_delta_minus: torch.Tensor | None = None
+        stop_local_delta_plus: torch.Tensor | None = None
+        stop_local_mask: torch.Tensor | None = None
+        stop_loss_weight = 0.0
+        if (
+            self.training
+            and self.stop_loss_weight > 0.0
+            and self._stop_probe_pending
+        ):
+            batch_size = posterior_mean.shape[0]
+            probe_samples = int(self.stop_sufficiency_samples)
+            probe_samples = (
+                batch_size
+                if probe_samples <= 0
+                else max(1, min(probe_samples, batch_size))
+            )
+            (
+                stop_local_k,
+                stop_local_ce,
+                stop_local_delta_minus,
+                stop_local_delta_plus,
+            ) = self._compute_stop_local_marginals(
+                posterior_mean,
+                targets,
+                valid_hard,
+                has_padding=has_padding,
+                right_padding=right_padding,
+                max_samples=probe_samples,
+            )
+            stop_local_mask = torch.zeros(
+                batch_size,
+                dtype=torch.bool,
+                device=posterior_mean.device,
+            )
+            stop_local_mask[:probe_samples] = True
+            stop_loss_weight = float(self.stop_loss_weight) * float(
+                self._stop_probe_scale
+            )
+
         input_len = (idx != self.pad_id).to(torch.float32).sum(dim=1)
         total, self.last_loss_metrics, self.last_loss_terms = compute_losses(
             logits=logits,
             targets=targets,
             stop_prob=stop_prob,
+            stop_logits=stop_logits,
             soft_prefix=soft_prefix,
             valid_hard=valid_hard,
             soft_len=soft_len,
@@ -563,7 +802,44 @@ class LLMTranslatorModel(TranslatorTrainingMixin):
             prior_kl_weight=self.prior_kl_weight,
             mask_strength=strength,
             input_len=input_len,
+            stop_local_k=stop_local_k,
+            stop_local_ce=stop_local_ce,
+            stop_local_delta_minus=stop_local_delta_minus,
+            stop_local_delta_plus=stop_local_delta_plus,
+            stop_local_mask=stop_local_mask,
+            stop_sufficiency_lambda=float(self._effective_stop_lambda()),
+            stop_sufficiency_temperature=float(
+                self.stop_sufficiency_temperature
+            ),
+            stop_loss_weight=stop_loss_weight,
+            stop_position_bias=self.stop_position_bias,
         )
+        if self.training and self._stop_probe_pending:
+            # 探针指标不参与 accum 平均：从 loss 指标移出，由训练步单独合并展示
+            self._last_stop_probe_metrics = {
+                name: self.last_loss_metrics.pop(name)
+                for name in (
+                    "stop_loss",
+                    "stop_bce",
+                    "stop_ce",
+                    "stop_len_cost",
+                    "stop_margin_minus",
+                    "stop_margin_plus",
+                    "stop_want_long_frac",
+                    "stop_want_short_frac",
+                )
+                if name in self.last_loss_metrics
+            }
+            self._last_stop_local_k = stop_local_k
+            self._last_stop_local_ce = stop_local_ce
+            self._last_stop_local_delta_minus = stop_local_delta_minus
+            self._last_stop_local_delta_plus = stop_local_delta_plus
+            scale = float(self._stop_probe_scale)
+            if scale != 1.0 and "stop_loss" in self._last_stop_probe_metrics:
+                self._last_stop_probe_metrics["stop_loss"] = (
+                    self._last_stop_probe_metrics["stop_loss"] / scale
+                )
+            self._stop_probe_pending = False
         return logits, total
 
     @torch.no_grad()
@@ -571,7 +847,7 @@ class LLMTranslatorModel(TranslatorTrainingMixin):
         self, idx: torch.Tensor, has_padding: bool = True
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         """返回后验均值、对数方差、停止概率与有效位置 mask，供评估与缓存使用。"""
-        posterior_mean, posterior_logvar, _, _, valid_hard, _, stop_prob = (
+        posterior_mean, posterior_logvar, _, _, valid_hard, _, stop_prob, _ = (
             self._efficient_source(idx, has_padding)
         )
         return posterior_mean, posterior_logvar, stop_prob, valid_hard
@@ -681,7 +957,7 @@ class LLMTranslatorModel(TranslatorTrainingMixin):
         right_padding: bool = False,
     ) -> tuple[torch.Tensor, float, float]:
         """评估用一次前向返回 logits 与 EOS 指标，避免重复编码。"""
-        posterior_mean, _posterior_logvar, _, _, valid_hard, _, _ = (
+        posterior_mean, _posterior_logvar, _, _, valid_hard, _, _, _ = (
             self._efficient_source(idx, has_padding)
         )
         logits = self._human_outputs(
@@ -711,7 +987,7 @@ class LLMTranslatorModel(TranslatorTrainingMixin):
     ) -> torch.Tensor:
         max_content_len = self.max_data_len - 1
         idx = idx[:, -max_content_len:]
-        posterior_mean, _posterior_logvar, _, _, valid_hard, _, _ = (
+        posterior_mean, _posterior_logvar, _, _, valid_hard, _, _, _ = (
             self._efficient_source(idx)
         )
         T = idx.shape[1]

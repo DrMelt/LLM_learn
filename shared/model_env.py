@@ -33,9 +33,30 @@ LOSS_SECTIONS: tuple[tuple[str, tuple[str, ...]], ...] = (
             "reward",
             "valid_len",
             "expected_len",
+            "expected_len_std",
+            "expected_len_ratio",
             "len_corr",
             "stop_prob",
             "stop_prob_std",
+            "stop_argmax",
+            "stop_entropy",
+            "stop_logit_positional_var",
+            "stop_logit_sample_var",
+            "stop_logit_sample_var_ratio",
+            "stop_logit_peak_std",
+            "stop_position_bias_norm",
+        ),
+    ),
+    (
+        "stop_loss",
+        (
+            "stop_bce",
+            "stop_ce",
+            "stop_len_cost",
+            "stop_margin_minus",
+            "stop_margin_plus",
+            "stop_want_long_frac",
+            "stop_want_short_frac",
         ),
     ),
     (
@@ -45,10 +66,12 @@ LOSS_SECTIONS: tuple[tuple[str, tuple[str, ...]], ...] = (
             "reg_cov_loss",
             "reg_mean_loss",
             "reg_norm_loss",
+            "reg_pos_var_loss",
             "var",
             "cov",
             "mean_sq",
             "norm",
+            "pos_var",
             "pos_std",
             "pos_std_min",
             "pos_norm_min",
@@ -70,15 +93,16 @@ LOSS_SECTIONS: tuple[tuple[str, tuple[str, ...]], ...] = (
 )
 # 仅展示训练步单值的状态量，评估列永远重复同一常量，单独放入脚注
 STEP_ONLY_METRICS: frozenset[str] = frozenset(
-    {"price", "mask_strength", "total_loss"}
+    {"price", "mask_strength", "total_loss", "stop_loss_weight"}
 )
-GRAD_TERM_ORDER: tuple[str, ...] = ("token", "length", "reg", "prior")
+GRAD_TERM_ORDER: tuple[str, ...] = ("token", "length", "reg", "prior", "stop")
 GRAD_GROUP_ORDER: tuple[str, ...] = (
     "human",
     "encoder",
     "latent_decoder",
     "decoder",
     "latent",
+    "stop",
     "prior",
 )
 METRIC_WIDTH: int = 9
@@ -170,6 +194,12 @@ GRAD_SUMMARY_METRICS: frozenset[str] = frozenset(
         "grad_clipped",
         "grad_scale",
         "grad_skipped",
+        "grad_stop_token_norm",
+        "grad_stop_length_norm",
+        "grad_stop_sufficiency_norm",
+        "grad_stop_length_ratio",
+        "grad_stop_sufficiency_ratio",
+        "grad_stop_len_suff_ratio",
     }
 )
 
@@ -387,6 +417,79 @@ def _grad_norm_summary(
     return pack_items("总梯度范数  ", items, width, 12)
 
 
+def _grad_stop_summary(
+    grad_metrics: dict[str, float | torch.Tensor],
+    width: int,
+) -> list[Text]:
+    """生成停止头参数组的梯度摘要。
+
+    该组只包含名称以 ``stop_`` 开头的参数，与“总梯度范数”的全模型口径
+    不同，因此单独成块，避免把局部比值误读成全模型比例。
+    """
+    token_norm = grad_metrics.get("grad_stop_token_norm")
+    length_norm = grad_metrics.get("grad_stop_length_norm")
+    suff_norm = grad_metrics.get("grad_stop_sufficiency_norm")
+    length_ratio = grad_metrics.get("grad_stop_length_ratio")
+    suff_ratio = grad_metrics.get("grad_stop_sufficiency_ratio")
+    combined_ratio = grad_metrics.get("grad_stop_len_suff_ratio")
+    if all(
+        value is None
+        for value in (
+            token_norm,
+            length_norm,
+            suff_norm,
+            length_ratio,
+            suff_ratio,
+            combined_ratio,
+        )
+    ):
+        return []
+    items: list[Text] = []
+    if token_norm is not None:
+        items.append(
+            Text.assemble(
+                ("token ", SUB_LABEL_STYLE),
+                _format_metric(token_norm),
+            )
+        )
+    if length_norm is not None:
+        items.append(
+            Text.assemble(
+                ("length ", SUB_LABEL_STYLE),
+                _format_metric(length_norm),
+            )
+        )
+    if suff_norm is not None:
+        items.append(
+            Text.assemble(
+                ("suff ", SUB_LABEL_STYLE),
+                _format_metric(suff_norm),
+            )
+        )
+    if length_ratio is not None:
+        items.append(
+            Text.assemble(
+                ("len/token ", SUB_LABEL_STYLE),
+                _format_metric(length_ratio),
+            )
+        )
+    if suff_ratio is not None:
+        items.append(
+            Text.assemble(
+                ("suff/token ", SUB_LABEL_STYLE),
+                _format_metric(suff_ratio),
+            )
+        )
+    if combined_ratio is not None:
+        items.append(
+            Text.assemble(
+                ("(len+suff)/token ", SUB_LABEL_STYLE),
+                _format_metric(combined_ratio),
+            )
+        )
+    return pack_items("停止头梯度  ", items, width, 12)
+
+
 def _status_grad_group_tables(
     grad_metrics: dict[str, float | torch.Tensor],
     width: int,
@@ -498,6 +601,7 @@ def _status_grad_block(
     parts: list[Table | Text] = []
     parts.extend(wrap_text(heading, width))
     parts.extend(_grad_norm_summary(grad_metrics, width))
+    parts.extend(_grad_stop_summary(grad_metrics, width))
     if grad_table is not None:
         grad_table.width = _natural_width(grad_table)
         parts.append(grad_table)

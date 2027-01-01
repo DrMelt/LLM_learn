@@ -209,7 +209,9 @@ class TranslatorTrainingMixin(LLM_ModelBase):
             return "decoder"
         if name.startswith("prior."):
             return "prior"
-        if name.startswith(("latent_", "efficient_", "stop_")):
+        if name.startswith("stop_"):
+            return "stop"
+        if name.startswith(("latent_", "efficient_")):
             return "latent"
         return "human"
 
@@ -220,6 +222,9 @@ class TranslatorTrainingMixin(LLM_ModelBase):
     ) -> dict[str, float]:
         """统计裁剪前的分项梯度范数、余弦/投影占比与分模块梯度范数。
 
+        额外在停止头参数子集（名称以 ``stop_`` 开头）上统计
+        ``token_loss``、``length_loss`` 与 ``stop_loss`` 的梯度范数及其相对
+        ``token_loss`` 的比值，用于观察停止头被长度/充分性监督主导的程度。
         所有标量先在设备端打包，再一次性传回 CPU，避免逐参数同步阻塞 GPU。
         """
         metrics: dict[str, float] = {}
@@ -241,6 +246,7 @@ class TranslatorTrainingMixin(LLM_ModelBase):
             "latent_decoder",
             "decoder",
             "latent",
+            "stop",
             "prior",
         )
         group_grads: dict[str, list[torch.Tensor]] = {group: [] for group in groups}
@@ -266,6 +272,56 @@ class TranslatorTrainingMixin(LLM_ModelBase):
             group_tensors.append(group_sq_tensor)
             group_names.append(group)
 
+        stop_metric_names: list[str] = []
+        stop_metric_tensors: list[torch.Tensor] = []
+        stop_chunks: list[tuple[int, int]] = []
+        offset = 0
+        for name, param in named_params:
+            size = param.numel()
+            if name.startswith("stop_"):
+                stop_chunks.append((offset, offset + size))
+            offset += size
+        if stop_chunks and "token_loss" in term_totals:
+            def _stop_term_grad(term_name: str) -> torch.Tensor | None:
+                vector = term_totals.get(term_name)
+                if vector is None:
+                    return None
+                return torch.cat(
+                    [vector[start:end] for start, end in stop_chunks]
+                ).to(torch.float32)
+
+            token_grad = _stop_term_grad("token_loss")
+            assert token_grad is not None
+            token_norm = token_grad.norm()
+            denom = token_norm.clamp_min(1e-12)
+            stop_metric_names.append("grad_stop_token_norm")
+            stop_metric_tensors.append(token_norm)
+            length_grad = _stop_term_grad("length_loss")
+            stop_grad = _stop_term_grad("stop_loss")
+            if length_grad is not None:
+                length_norm = length_grad.norm()
+                stop_metric_names.extend(
+                    ["grad_stop_length_norm", "grad_stop_length_ratio"]
+                )
+                stop_metric_tensors.extend(
+                    [length_norm, length_norm / denom]
+                )
+            if stop_grad is not None:
+                suff_norm = stop_grad.norm()
+                stop_metric_names.extend(
+                    [
+                        "grad_stop_sufficiency_norm",
+                        "grad_stop_sufficiency_ratio",
+                    ]
+                )
+                stop_metric_tensors.extend(
+                    [suff_norm, suff_norm / denom]
+                )
+            if length_grad is not None and stop_grad is not None:
+                combined_norm = (length_grad + stop_grad).norm()
+                stop_metric_names.append("grad_stop_len_suff_ratio")
+                stop_metric_tensors.append(combined_norm / denom)
+
         device = (
             total.device
             if total.numel()
@@ -289,6 +345,10 @@ class TranslatorTrainingMixin(LLM_ModelBase):
                 tensor.to(device=device, dtype=torch.float64)
                 for tensor in group_tensors
             ),
+            *(
+                tensor.to(device=device, dtype=torch.float64)
+                for tensor in stop_metric_tensors
+            ),
         ]
         values = torch.stack(scalars).to(device="cpu").tolist()
         total_sq = max(values[0], 0.0)
@@ -310,6 +370,9 @@ class TranslatorTrainingMixin(LLM_ModelBase):
             metrics[f"grad_group_{group}_norm"] = max(
                 group_sq.get(group, 0.0), 0.0
             ) ** 0.5
+        stop_offset = 1 + 2 * count + len(group_tensors)
+        for index, name in enumerate(stop_metric_names):
+            metrics[name] = values[stop_offset + index]
         return metrics
 
     @torch.no_grad()
@@ -446,6 +509,13 @@ class TranslatorTrainingMixin(LLM_ModelBase):
         )
         term_grad_totals: dict[str, torch.Tensor] = {}
         metric_acc = _MetricAccumulator()
+        stop_weight = float(self.stop_loss_weight)
+        stop_interval = max(1, int(self.stop_sufficiency_interval))
+        probe_step = stop_weight > 0.0 and (
+            self.iter_n % stop_interval == 0 or collect_grads
+        )
+        self._stop_probe_pending = probe_step
+        self._stop_probe_scale = float(accum_steps) if probe_step else 1.0
         for _ in range(accum_steps):
             max_content_len = min(max_data_len - 1, self.max_data_len - 1)
             lengths = sample_batch_lengths(
@@ -537,6 +607,14 @@ class TranslatorTrainingMixin(LLM_ModelBase):
             self.last_grad_step = self.iter_n + 1
         if not step_skipped:
             scheduler.step()
-        self.last_train_metrics = metric_acc.finalize(scale=1.0 / accum_steps)
+        train_metrics = metric_acc.finalize(scale=1.0 / accum_steps)
+        probe_metrics = self._last_stop_probe_metrics
+        if probe_metrics:
+            train_metrics.update(probe_metrics)
+        if stop_weight > 0.0:
+            train_metrics["stop_loss_weight"] = stop_weight
+        self._stop_probe_pending = False
+        self._stop_probe_scale = 1.0
+        self.last_train_metrics = train_metrics
         assert self.last_train_metrics
         self.iter_n += 1
