@@ -26,7 +26,7 @@
     v(0.06cm)
     legend[
       #box(maskgrid(kind: "causal", n: 4, c: 0.052, gap: 0.009))#h(0.05cm)因果掩码
-      #h(0.18cm)#box(maskgrid(kind: "dual-prefix", n: 4, c: 0.052, gap: 0.009))#h(0.05cm)硬前缀前向 $+$ 软 log 掩码反向（$log(p)^s$）
+      #h(0.18cm)#box(maskgrid(kind: "dual-prefix", n: 4, c: 0.052, gap: 0.009))#h(0.05cm)硬前缀前向 $+$ 软值门控反向（$p^s$）
       #h(0.20cm)#line-sample(flow-stroke, len: 0.44cm)#h(0.06cm)主数据流
       #h(0.16cm)#line-sample(aux-stroke, len: 0.44cm)#h(0.06cm)detach 权重（梯度截断）
       #h(0.18cm)#text(fill: muted)[$dagger$] 权重绑定

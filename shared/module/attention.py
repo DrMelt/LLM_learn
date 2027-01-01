@@ -2,7 +2,7 @@ import torch
 from torch import nn
 from torch.nn import functional as F
 
-from .attention_masks import log_mask_bias, mask_bias
+from .attention_masks import mask_bias
 
 _CAUSAL_MASK_CACHE: dict[tuple[int, int, torch.device, torch.dtype], torch.Tensor] = {}
 
@@ -376,8 +376,12 @@ class CrossAttention(nn.Module):
         """硬掩码前向，可选双路径软掩码反向。
 
         ``attn_mask`` 为 SDPA 原生掩码，``key_mask`` 为对序列 a 的逐键硬掩码。
-        ``soft_key_log_mask`` 为对数存活概率，软路径用 ``log_mask_bias`` 构造加性
-        偏置；前向严格等于硬路径，反向经软路径回传梯度。
+        ``soft_key_log_mask`` 为对数存活概率，软路径用乘法值门控
+        ``exp(soft_key_log_mask * strength)`` 缩放 value 通道构造；前向严格等于
+        硬路径，反向经软路径回传梯度（含 stop logits）。
+
+        相比加性 ``log_mask_bias``，值门控不改变 QK 打分，且不会在注意力分布
+        饱和时把停止头梯度压到消失。
         """
         q = _split_heads(
             self.query_projection(b),
@@ -399,14 +403,12 @@ class CrossAttention(nn.Module):
         if soft_key_log_mask is None:
             out = hard_out
         else:
+            soft_gate = torch.exp(soft_key_log_mask.float() * key_mask_strength)
             soft_out = _sdpa(
                 q,
                 k,
-                v,
-                _match_mask_dtype(
-                    log_mask_bias(soft_key_log_mask, strength=key_mask_strength),
-                    q.dtype,
-                ),
+                _apply_value_gate(v, soft_gate),
+                None,
                 enable_gqa=self._enable_gqa,
             )
             # 前向严格等于硬路径，反向仅经软路径回传梯度（含 stop logits）

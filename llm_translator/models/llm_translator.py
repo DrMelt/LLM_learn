@@ -18,7 +18,7 @@ class LLMTranslatorModel(TranslatorTrainingMixin):
 
     人类语言侧（嵌入、源编码器、人类解码器）使用 ``n_embd`` 维度；
     高效向量与潜向量提取解码器使用 ``latent_dim`` 维度，两侧之间不做维度投影。
-    潜向量提取解码器输出经 ``latent_output_projection`` 与 ``latent_norm``
+    潜向量提取解码器输出经 ``latent_output_projection`` 与无仿射参数的 ``latent_norm``
     得到后验均值 ``posterior_mean``，再由 ``latent_logvar_projection`` 得到
     后验对数方差 ``posterior_logvar``；训练时以重参数化
     ``z = posterior_mean + exp(0.5 * posterior_logvar) * eps`` 采样，
@@ -30,6 +30,7 @@ class LLMTranslatorModel(TranslatorTrainingMixin):
     ``head_dim`` 与 ``latent_head_dim`` 显式指定两侧每头维度，不从隐层宽度派生；
     ``latent_head_dim`` 缺省时与 ``head_dim`` 相同。``num_q_heads`` 为 query 头数，
     ``num_kv_heads`` 为 key/value 头数，二者缺省时相等以退化为标准 MHA。
+    潜侧 ``latent_norm`` 不启用仿射参数，避免重建 CE 持续放大其缩放系数。
     """
 
     def __init__(
@@ -115,7 +116,12 @@ class LLMTranslatorModel(TranslatorTrainingMixin):
         self.latent_output_projection: nn.Linear = nn.Linear(
             latent_dim, latent_dim, bias=False
         )
-        self.latent_norm: nn.LayerNorm = nn.LayerNorm(latent_dim)
+        # 不使用仿射参数的 LayerNorm：仿射缩放 γ 会被重建 CE 持续放大，
+        # 导致潜向量尺度与解码器残差流失控；无仿射归一化把后验均值尺度
+        # 固定在单位方差量级，从结构上杜绝潜尺度漂移
+        self.latent_norm: nn.LayerNorm = nn.LayerNorm(
+            latent_dim, elementwise_affine=False
+        )
         self.latent_logvar_projection: nn.Linear = nn.Linear(
             latent_dim, latent_dim, bias=True
         )

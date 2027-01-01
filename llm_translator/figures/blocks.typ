@@ -6,7 +6,7 @@
 // - FFN 内部（Linear → SiLU → Linear）为标准件，图内单节点 + 图例说明；残差公式以行下公式给出，
 //   与 shared/module/transformer_blocks.py 的实现一致；图注只做标识。
 // 排版：三个子图纵向排列、各自居中；(b) 残差线上下交替，避免与 memory 支路交叉。
-// 图例中 Cross 采用“硬前缀前向 + 软 log 反向”混合掩码图标。
+// 图例中 Cross 采用“硬前缀前向 + 软值门控反向”混合掩码图标。
 
 #figure-page(width: 18cm, margin: (x: 0.3cm, y: 0.25cm))[
   #figure({
@@ -27,7 +27,7 @@
     ]
     v(0.05cm)
     legend[
-      FFN 均为 Linear → SiLU → Linear 标准前馈；注意力均为 $4$ 头；Cross 训练时硬前缀前向、软 log 反向（推理仅硬前缀）
+      FFN 均为 Linear → SiLU → Linear 标准前馈；注意力均为 $4$ 头；Cross 训练时硬前缀前向、软值门控反向（推理仅硬前缀）
     ]
     v(0.12cm)
 

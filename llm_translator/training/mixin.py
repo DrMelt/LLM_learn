@@ -7,8 +7,9 @@ from shared.model_base import LLM_ModelBase
 
 GRAD_CLIP_MAX_NORM: float = 30.0
 # FP16 GradScaler 允许的最小损失缩放倍数：防止连续溢出回退后缩放系数塌缩到
-# 下溢区间，导致整条 FP16 路径的梯度变成 0
-GRAD_SCALE_FLOOR: float = 1.0
+# 下溢区间，导致整条 FP16 路径的梯度变成 0（FP16 最小正规数约 6e-5，
+# 梯度量级约 1e-3 时需要足够缩放倍数避免梯度下溢）
+GRAD_SCALE_FLOOR: float = 32.0
 # 评估采样固定种子：同一评估配置每次构造同一评估批次，消除评估点间采样抖动
 EVAL_SAMPLE_SEED: int = 0
 
@@ -114,7 +115,7 @@ class TranslatorTrainingMixin(LLM_ModelBase):
     grad_log_interval: int = 0
     # 大于 0 时训练阶段长度价格从 0 线性升到 length_price 的步数；0 表示直接使用目标价格
     length_price_warmup_iters: int = 0
-    # 软路径概率掩码强度，缩放 log(p) 加性偏置；评估时始终使用目标强度
+    # 软路径概率掩码强度，缩放乘法值门控 p ** strength；评估时始终使用目标强度
     prob_mask_strength: float = 1.0
     # 大于 0 时训练阶段概率掩码强度从 0 线性升到 prob_mask_strength 的步数
     prob_mask_strength_warmup_iters: int = 0

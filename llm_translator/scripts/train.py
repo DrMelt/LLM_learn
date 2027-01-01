@@ -147,7 +147,7 @@ def parse_args() -> argparse.Namespace:
         "--prob-mask-strength",
         type=float,
         default=None,
-        help="软路径掩码强度，缩放双路径反向的 log(p) 加性偏置，1 为原始 log(p)",
+        help="软路径掩码强度，缩放双路径反向的乘法值门控 p ** strength，1 为原始 p",
     )
     parser.add_argument(
         "--prob-mask-strength-warmup-iters",
@@ -580,6 +580,8 @@ def train() -> None:
             or not hasattr(train_env.model, "latent_logvar_projection")
             or not hasattr(train_env.model, "human_output_projection")
             or not hasattr(train_env.model, "human_norm")
+            or not hasattr(train_env.model, "latent_norm")
+            or getattr(train_env.model.latent_norm, "weight", None) is not None
             or not hasattr(train_env.model, "prior")
             or not hasattr(train_env.model.prior, "logvar_output")
         ):
